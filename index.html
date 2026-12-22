@@ -51,6 +51,7 @@ const vehicles = new Map(); // trip_id -> { from, to, start, props }
 
 const map = new maplibregl.Map({
   container: "map",
+  fadeDuration: 0, // otherwise arrows stay faint while positions keep updating
   style: "https://tiles.openfreemap.org/styles/liberty",
   center: [-93.19, 44.955],
   zoom: 11.5,
@@ -126,7 +127,7 @@ function draw() {
   }
   map.getSource("vehicles").setData(collection(dots));
   map.getSource("trains-3d").setData(collection(cars));
-  setTimeout(draw, 100);
+  setTimeout(draw, 500);
 }
 
 // Track lines and stations come from OpenStreetMap, through the free Overpass service
@@ -396,7 +397,7 @@ function drawBuses() {
   }
   map.getSource("buses").setData(collection(dots));
   map.getSource("buses-3d").setData(collection(boxes));
-  setTimeout(drawBuses, 200);
+  setTimeout(drawBuses, 500);
 }
 
 function addBusLayer() {
