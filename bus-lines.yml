@@ -91,6 +91,24 @@ jobs:
               json.dump({"lines": collection(lines), "stations": collection(stations)}, f,
                         separators=(",", ":"))
           print(len(lines), "rail shapes and", len(stations), "stations")
+
+          # bus stops, each tagged with the routes that serve it
+          route_of = {t["trip_id"]: t["route_id"] for t in rows("trips.txt") if t["route_id"] in bus}
+          served = {}
+          for s in rows("stop_times.txt"):
+              route = route_of.get(s["trip_id"])
+              if route:
+                  served.setdefault(s["stop_id"], set()).add(route)
+          stops = [{"type": "Feature",
+                    "properties": {"id": s["stop_id"], "name": s["stop_name"],
+                                   "routes": "|" + "|".join(sorted(served[s["stop_id"]])) + "|"},
+                    "geometry": {"type": "Point", "coordinates":
+                                 [round(float(s["stop_lon"]), 5), round(float(s["stop_lat"]), 5)]}}
+                   for s in rows("stops.txt") if s["stop_id"] in served]
+          assert stops, "no bus stops found"
+          with open("bus-stops.json", "w") as f:
+              json.dump(collection(stops), f, separators=(",", ":"))
+          print(len(stops), "bus stops")
           PY
       - name: Save the file and republish the site
         env:
@@ -98,7 +116,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bus-lines.geojson tracks.json
+          git add bus-lines.geojson tracks.json bus-stops.json
           git diff --cached --quiet && exit 0
           git commit -m "Update map lines"
           git push

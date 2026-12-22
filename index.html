@@ -383,8 +383,46 @@ function loadBusLines() {
   })();
 }
 
+// Bus stops: loaded when you first zoom in close or follow a bus
+let busStops;
+function loadBusStops() {
+  return busStops ||= (async () => {
+    try {
+      const res = await fetch("bus-stops.json");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      map.getSource("bus-stops").setData(await res.json());
+    } catch (err) {
+      console.error("Bus stops didn't load:", err);
+      busStops = null;
+    }
+  })();
+}
+
+function addBusStopLayers() {
+  map.addSource("bus-stops", { type: "geojson", data: collection([]) });
+  const paint = { "circle-radius": 5, "circle-color": "#fff",
+                  "circle-stroke-color": "#e4572e", "circle-stroke-width": 2.5 };
+  // every stop when zoomed in, plus the followed bus's stops at any zoom
+  map.addLayer({ id: "bus-stops", type: "circle", source: "bus-stops", minzoom: 14.5, paint });
+  map.addLayer({ id: "bus-stops-picked", type: "circle", source: "bus-stops",
+    filter: ["in", "|none|", ["get", "routes"]],
+    paint: { ...paint, "circle-stroke-color": "#d81b60" } });
+  for (const layer of ["bus-stops", "bus-stops-picked"]) {
+    map.on("click", layer, e => {
+      // a train or bus sitting on the stop takes the tap instead
+      const onTop = map.queryRenderedFeatures(e.point,
+        { layers: ["buses", "buses-3d", "vehicles", "trains-3d"] });
+      if (!onTop.length) showStop(e.features[0].properties.id);
+    });
+  }
+  map.on("zoomend", () => { if (map.getZoom() >= 14.5) loadBusStops(); });
+  if (map.getZoom() >= 14.5) loadBusStops();
+}
+
 // highlight the line of the bus being followed (null clears it)
 function pickBusLine(route) {
+  map.setFilter("bus-stops-picked", ["in", `|${route || "none"}|`, ["get", "routes"]]);
+  if (route) loadBusStops();
   map.setFilter("bus-line-picked", ["==", ["get", "route"], route || "none"]);
   if (route) loadBusLines();
 }
@@ -611,6 +649,7 @@ loadAlerts();
 map.on("load", () => {
   addBusLineLayers(); // lines go underneath everything
   addTrackLayers(); // added first so trains draw on top
+  addBusStopLayers();
   showTracks();
   addBusLayer(); // before trains, so trains stay on top
   loadBusLabels().catch(console.error);
