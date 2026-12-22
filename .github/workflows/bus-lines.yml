@@ -1,0 +1,71 @@
+name: Update bus lines
+on:
+  workflow_dispatch:        # lets you run it by hand
+  schedule:
+    - cron: "17 11 * * 0"   # and every Sunday morning
+permissions:
+  contents: write
+  pages: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Metro Transit's schedule and save the bus route shapes
+        run: |
+          curl -fsSL -o /tmp/gtfs.zip https://svc.metrotransit.org/mtgtfs/gtfs.zip
+          python3 - <<'PY'
+          import csv, io, json, zipfile
+          z = zipfile.ZipFile("/tmp/gtfs.zip")
+          def rows(name):
+              return csv.DictReader(io.TextIOWrapper(z.open(name), "utf-8-sig"))
+
+          bus = {r["route_id"] for r in rows("routes.txt") if r["route_type"] == "3"}
+          used = {(t["route_id"], t["shape_id"]) for t in rows("trips.txt")
+                  if t["route_id"] in bus and t.get("shape_id")}
+          wanted = {shape for _, shape in used}
+          points = {}
+          for p in rows("shapes.txt"):
+              if p["shape_id"] in wanted:
+                  points.setdefault(p["shape_id"], []).append(
+                      (int(p["shape_pt_sequence"]),
+                       [round(float(p["shape_pt_lon"]), 5), round(float(p["shape_pt_lat"]), 5)]))
+
+          def thin(line, tolerance=0.00005):   # drop points that barely change the shape
+              keep, todo = {0, len(line) - 1}, [(0, len(line) - 1)]
+              while todo:
+                  a, b = todo.pop()
+                  (x1, y1), (x2, y2) = line[a], line[b]
+                  dx, dy = x2 - x1, y2 - y1
+                  worst, far = 0, None
+                  for i in range(a + 1, b):
+                      x, y = line[i]
+                      t = max(0, min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy or 1)))
+                      d = ((x - x1 - t * dx) ** 2 + (y - y1 - t * dy) ** 2) ** 0.5
+                      if d > worst:
+                          worst, far = d, i
+                  if worst > tolerance:
+                      keep.add(far)
+                      todo += [(a, far), (far, b)]
+              return [line[i] for i in sorted(keep)]
+
+          features = [{"type": "Feature", "properties": {"route": route},
+                       "geometry": {"type": "LineString",
+                                    "coordinates": thin([xy for _, xy in sorted(points[shape])])}}
+                      for route, shape in sorted(used) if len(points.get(shape, [])) > 1]
+          assert features, "no bus shapes found"
+          with open("bus-lines.geojson", "w") as f:
+              json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
+          print(len(features), "shapes for", len({x["properties"]["route"] for x in features}), "routes")
+          PY
+      - name: Save the file and republish the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bus-lines.geojson
+          git diff --cached --quiet && exit 0
+          git commit -m "Update bus lines"
+          git push
+          gh api -X POST "repos/${{ github.repository }}/pages/builds"
