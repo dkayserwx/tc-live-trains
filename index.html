@@ -135,28 +135,12 @@ function draw() {
   setTimeout(draw, 500);
 }
 
-// Track lines and stations come from OpenStreetMap, through the free Overpass service
-const TRACK_QUERY = `[out:json][timeout:25];
-rel[route=light_rail](44.83,-93.35,45.02,-93.05)->.lines;
-.lines out geom;
-node(r.lines);
-out;`;
-
+// Track lines and stations come from tracks.json, built in this repository from Metro Transit's schedule
 async function loadTracks() {
-  let data;
-  try {
-    data = JSON.parse(localStorage.getItem("tracks-v1"));
-  } catch (e) {}
-  if (!data) {
-    const res = await fetch("https://overpass-api.de/api/interpreter", {
-      method: "POST",
-      body: new URLSearchParams({ data: TRACK_QUERY }),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    data = buildTracks((await res.json()).elements);
-    if (!data.lines.features.length) throw new Error("No track data returned");
-    try { localStorage.setItem("tracks-v1", JSON.stringify(data)); } catch (e) {}
-  }
+  const res = await fetch("tracks.json");
+  if (!res.ok) throw new Error(res.status === 404 ? "tracks.json not found" : `HTTP ${res.status}`);
+  const data = await res.json();
+  for (const f of data.lines.features) f.properties.color = ROUTES.find(r => r.id === f.properties.route)?.color;
   indexTracks(data.lines);
   map.getSource("tracks").setData(data.lines);
   map.getSource("stations").setData(data.stations);
@@ -174,33 +158,6 @@ async function showTracks(attempt = 1) {
     note.textContent = `Tracks didn't load (try ${attempt} of 3): ${err.message}`;
     if (attempt < 3) setTimeout(() => showTracks(attempt + 1), 20000);
   }
-}
-
-function buildTracks(elements) {
-  const lines = [], stations = [], stopIds = new Set(), names = new Set();
-  for (const rel of elements.filter(e => e.type === "relation")) {
-    const label = `${rel.tags.name || ""} ${rel.tags.ref || ""}`;
-    const route = ROUTES.find(r => label.includes(r.name.split(" ")[0]));
-    if (!route) continue;
-    for (const m of rel.members) {
-      if (m.type === "node") stopIds.add(m.ref);
-      // ways without a role are track; the others are platforms
-      if (m.type === "way" && !m.role && m.geometry) {
-        lines.push({
-          type: "Feature",
-          geometry: { type: "LineString", coordinates: m.geometry.map(g => [g.lon, g.lat]) },
-          properties: { color: route.color },
-        });
-      }
-    }
-  }
-  for (const n of elements) {
-    const name = n.tags && n.tags.name;
-    if (n.type !== "node" || !stopIds.has(n.id) || !name || names.has(name)) continue;
-    names.add(name);
-    stations.push({ type: "Feature", geometry: { type: "Point", coordinates: [n.lon, n.lat] }, properties: { name } });
-  }
-  return { lines: collection(lines), stations: collection(stations) };
 }
 
 function addTrackLayers() {
