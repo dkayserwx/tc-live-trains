@@ -18,7 +18,7 @@
 <body>
 <div id="map"></div>
 <div id="status">Loading map…</div>
-<label id="busToggle"><input type="checkbox" id="showBuses" checked> Buses <span id="busCount"></span></label>
+<label id="busToggle"><input type="checkbox" id="showBuses" checked> Buses <span id="busCount"></span><div id="trackNote"></div></label>
 <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script>
 // Light rail lines. Buses come from a separate feed further down.
@@ -124,6 +124,20 @@ async function loadTracks() {
   }
   map.getSource("tracks").setData(data.lines);
   map.getSource("stations").setData(data.stations);
+}
+
+// Try a few times, and show the reason on screen if it still fails
+async function showTracks(attempt = 1) {
+  const note = document.getElementById("trackNote");
+  note.textContent = "Loading tracks…";
+  try {
+    await loadTracks();
+    note.textContent = "";
+  } catch (err) {
+    console.error(err);
+    note.textContent = `Tracks didn't load (try ${attempt} of 3): ${err.message}`;
+    if (attempt < 3) setTimeout(() => showTracks(attempt + 1), 20000);
+  }
 }
 
 function buildTracks(elements) {
@@ -272,7 +286,7 @@ function addBusLayer() {
 
 map.on("load", () => {
   addTrackLayers(); // added first so trains draw on top
-  loadTracks().catch(err => console.error("Tracks didn't load:", err));
+  showTracks();
   addBusLayer(); // before trains, so trains stay on top
   loadBusLabels().catch(console.error);
   refreshBuses();
