@@ -7,6 +7,9 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
 <style>
   html, body, #map { margin: 0; height: 100%; }
+  #busToggle { position: absolute; left: 10px; bottom: 30px; padding: 8px 12px; background: #fff;
+    color: #222; border-radius: 8px; font: 14px system-ui, sans-serif;
+    box-shadow: 0 1px 6px rgba(0,0,0,.25); }
   #status { position: absolute; left: 10px; top: 10px; right: 60px; width: fit-content;
     padding: 8px 12px; background: #fff; color: #222; border-radius: 8px;
     font: 14px system-ui, sans-serif; box-shadow: 0 1px 6px rgba(0,0,0,.25); }
@@ -15,9 +18,10 @@
 <body>
 <div id="map"></div>
 <div id="status">Loading map…</div>
+<label id="busToggle"><input type="checkbox" id="showBuses" checked> Buses <span id="busCount"></span></label>
 <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script>
-// Add bus route numbers here later, e.g. { id: "921", name: "A Line", color: "#e4572e" }
+// Light rail lines. Buses come from a separate feed further down.
 const ROUTES = [
   { id: "901", name: "Blue Line",  color: "#0053a0" },
   { id: "902", name: "Green Line", color: "#00843d" },
@@ -166,9 +170,113 @@ function addTrackLayers() {
     paint: { "text-color": "#222", "text-halo-color": "#fff", "text-halo-width": 2 } });
 }
 
+// ---- Buses: one download covers every vehicle (GTFS-realtime, a compact binary format) ----
+const BUS_URL = "https://svc.metrotransit.org/mtgtfs/vehiclepositions.pb";
+const buses = new Map();
+const busLabels = {};
+
+// Minimal reader for the binary format: returns { fieldNumber: [values] }
+function readMessage(bytes) {
+  const fields = {};
+  let i = 0;
+  const varint = () => {
+    let value = 0, scale = 1, byte;
+    do { byte = bytes[i++]; value += (byte & 127) * scale; scale *= 128; } while (byte & 128);
+    return value;
+  };
+  while (i < bytes.length) {
+    const tag = varint(), type = tag % 8;
+    let value;
+    if (type === 0) value = varint();
+    else {
+      const length = type === 2 ? varint() : type === 5 ? 4 : type === 1 ? 8 : -1;
+      if (length < 0) throw new Error("Unexpected data in feed");
+      value = bytes.subarray(i, i += length);
+    }
+    (fields[Math.floor(tag / 8)] ||= []).push(value);
+  }
+  return fields;
+}
+
+function decodeVehicles(bytes) {
+  const text = b => b ? new TextDecoder().decode(b[0]) : "";
+  const float = b => new DataView(b[0].buffer, b[0].byteOffset, 4).getFloat32(0, true);
+  const sub = b => b ? readMessage(b[0]) : {};
+  return (readMessage(bytes)[2] || []).flatMap(entity => {
+    const e = readMessage(entity);
+    const v = sub(e[4]), trip = sub(v[1]), pos = sub(v[2]), bus = sub(v[8]);
+    if (!pos[1] || !pos[2]) return [];
+    return [{ id: text(bus[1]) || text(e[1]), route: text(trip[5]),
+              lat: float(pos[1]), lon: float(pos[2]), updated: v[5] ? v[5][0] : null }];
+  });
+}
+
+async function loadBusLabels() {
+  const res = await fetch("https://svc.metrotransit.org/nextrip/routes");
+  for (const r of await res.json()) busLabels[r.route_id] = r.route_label;
+}
+
+async function refreshBuses() {
+  try {
+    if (document.getElementById("showBuses").checked) {
+      const res = await fetch(BUS_URL, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const list = decodeVehicles(new Uint8Array(await res.arrayBuffer()));
+      const now = performance.now(), seen = new Set();
+      for (const b of list) {
+        if (ROUTES.some(r => r.id === b.route)) continue; // trains are drawn already
+        const to = [b.lon, b.lat], old = buses.get(b.id);
+        seen.add(b.id);
+        buses.set(b.id, { from: old ? position(old, now) : to, to, start: now,
+          props: { route: b.route, updated: b.updated } });
+      }
+      for (const id of buses.keys()) if (!seen.has(id)) buses.delete(id);
+      document.getElementById("busCount").textContent = `(${buses.size})`;
+    }
+  } catch (err) {
+    console.error(err);
+    document.getElementById("busCount").textContent = "(couldn't load)";
+  }
+  setTimeout(refreshBuses, REFRESH_MS);
+}
+
+function drawBuses() {
+  const now = performance.now();
+  map.getSource("buses").setData({
+    type: "FeatureCollection",
+    features: [...buses.values()].map(b => ({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: position(b, now) },
+      properties: b.props,
+    })),
+  });
+  setTimeout(drawBuses, 200);
+}
+
+function addBusLayer() {
+  map.addSource("buses", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+  map.addLayer({ id: "buses", type: "circle", source: "buses",
+    paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 15, 8],
+             "circle-color": "#e4572e", "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
+  map.on("click", "buses", e => {
+    const p = e.features[0].properties;
+    const age = p.updated ? ` · reported ${Math.max(0, Math.round(Date.now() / 1000 - p.updated))}s ago` : "";
+    new maplibregl.Popup()
+      .setLngLat(e.features[0].geometry.coordinates)
+      .setText(`Bus ${busLabels[p.route] || p.route || "(route unknown)"}${age}`)
+      .addTo(map);
+  });
+  document.getElementById("showBuses").addEventListener("change", e =>
+    map.setLayoutProperty("buses", "visibility", e.target.checked ? "visible" : "none"));
+}
+
 map.on("load", () => {
   addTrackLayers(); // added first so trains draw on top
   loadTracks().catch(err => console.error("Tracks didn't load:", err));
+  addBusLayer(); // before trains, so trains stay on top
+  loadBusLabels().catch(console.error);
+  refreshBuses();
+  drawBuses();
   map.addSource("vehicles", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
   map.addLayer({
     id: "vehicles", type: "circle", source: "vehicles",
