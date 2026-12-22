@@ -10,6 +10,16 @@
   #busToggle { position: absolute; left: 10px; bottom: 30px; padding: 8px 12px; background: #fff;
     color: #222; border-radius: 8px; font: 14px system-ui, sans-serif;
     box-shadow: 0 1px 6px rgba(0,0,0,.25); }
+  #menu { position: absolute; left: 10px; top: 56px; display: flex; gap: 6px; }
+  #menu button, #panel button { font: 14px system-ui, sans-serif; color: #222; background: #fff;
+    border: 1px solid #ccc; border-radius: 8px; padding: 8px 12px; }
+  #panel { position: absolute; right: 10px; bottom: 40px; width: min(320px, calc(100% - 40px));
+    max-height: 55%; overflow: auto; background: #fff; color: #222; border-radius: 10px; padding: 10px 12px;
+    font: 14px system-ui, sans-serif; box-shadow: 0 1px 8px rgba(0,0,0,.3); }
+  #panel[hidden] { display: none; }
+  #panel p { margin: 8px 0; }
+  #panel .row { display: block; width: 100%; text-align: left; margin: 4px 0; }
+  #panel input { font: 16px system-ui, sans-serif; padding: 7px; width: 100%; box-sizing: border-box; }
   #status { position: absolute; left: 10px; top: 10px; right: 60px; width: fit-content;
     padding: 8px 12px; background: #fff; color: #222; border-radius: 8px;
     font: 14px system-ui, sans-serif; box-shadow: 0 1px 6px rgba(0,0,0,.25); }
@@ -19,6 +29,12 @@
 <div id="map"></div>
 <div id="status">Loading map…</div>
 <label id="busToggle"><input type="checkbox" id="showBuses" checked> Buses <span id="busCount"></span><div id="trackNote"></div></label>
+<div id="menu">
+  <button id="stopButton">Stop #</button>
+  <button id="alertButton">Alerts</button>
+  <button id="goButton">Directions</button>
+</div>
+<div id="panel" hidden></div>
 <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script>
 // Light rail lines. Buses come from a separate feed further down.
@@ -26,8 +42,8 @@ const ROUTES = [
   { id: "901", name: "Blue Line",  color: "#0053a0" },
   { id: "902", name: "Green Line", color: "#00843d" },
 ];
-const REFRESH_MS = 10000;   // how often to ask Metro Transit for positions
-const GLIDE_MS = 9000;      // how long a dot takes to slide to its new spot
+const REFRESH_MS = 5000;   // how often to ask Metro Transit for positions
+const GLIDE_MS = 1;         // no sliding: jump straight to the newest position
 
 const statusEl = document.getElementById("status");
 const vehicles = new Map(); // trip_id -> { from, to, start, props }
@@ -75,7 +91,7 @@ async function refresh() {
         from: old ? position(old, now) : to,
         to,
         start: now,
-        props: { route: route.id, name: route.name, color: route.color,
+        props: { key, trip: item.trip_id, route: route.id, name: route.name, color: route.color,
                  direction: item.direction, updated: item.location_time },
       });
     }
@@ -300,7 +316,7 @@ function decodeVehicles(bytes) {
     const e = readMessage(entity);
     const v = sub(e[4]), trip = sub(v[1]), pos = sub(v[2]), bus = sub(v[8]);
     if (!pos[1] || !pos[2]) return [];
-    return [{ id: text(bus[1]) || text(e[1]), route: text(trip[5]),
+    return [{ id: text(bus[1]) || text(e[1]), route: text(trip[5]), trip: text(trip[1]),
               lat: float(pos[1]), lon: float(pos[2]), bearing: pos[3] ? float(pos[3]) : 0, updated: v[5] ? v[5][0] : null }];
   });
 }
@@ -326,7 +342,7 @@ async function refreshBuses() {
         const heading = b.bearing ? b.bearing * Math.PI / 180
           : Math.hypot(dx, dy) > 8 ? Math.atan2(dx, dy) : old ? old.heading : 0;
         buses.set(b.id, { heading, from: old ? position(old, now) : to, to, start: now,
-          props: { route: b.route, updated: b.updated } });
+          props: { key: b.id, trip: b.trip, route: b.route, updated: b.updated } });
       }
       for (const id of buses.keys()) if (!seen.has(id)) buses.delete(id);
       document.getElementById("busCount").textContent = `(${buses.size})`;
@@ -362,22 +378,199 @@ function addBusLayer() {
     layout: { "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 13,
               "text-offset": [0, -1.4] },
     paint: { "text-color": "#222", "text-halo-color": "#fff", "text-halo-width": 2 } });
-  for (const layer of ["buses", "buses-3d"]) {
-    map.on("click", layer, e => {
-      const p = e.features[0].properties;
-      const age = p.updated ? ` · reported ${Math.max(0, Math.round(Date.now() / 1000 - p.updated))}s ago` : "";
-      new maplibregl.Popup()
-        .setLngLat(e.lngLat)
-        .setText(`Bus ${busLabels[p.route] || p.route || "(route unknown)"}${age}`)
-        .addTo(map);
-    });
-  }
+  for (const layer of ["buses", "buses-3d"]) map.on("click", layer, e => ride("bus", e.features[0].properties.key));
   document.getElementById("showBuses").addEventListener("change", e => {
     for (const layer of ["buses", "buses-3d", "bus-labels"]) {
       map.setLayoutProperty(layer, "visibility", e.target.checked ? "visible" : "none");
     }
   });
 }
+
+// ---- Side panel: arrivals, ride-along, alerts, directions ----
+const API = "https://svc.metrotransit.org";
+const panel = document.getElementById("panel");
+let view = 0; // goes up whenever the panel changes, so old updates stop
+const stopNames = new Map();
+
+function el(tag, text, onClick) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (onClick) { node.onclick = onClick; node.className = "row"; }
+  return node;
+}
+
+function show(title, nodes) {
+  panel.replaceChildren(el("button", "✕ Close", closePanel), el("p", title), ...nodes);
+  panel.firstChild.className = "";
+  panel.hidden = false;
+}
+
+function closePanel() { view++; panel.hidden = true; }
+
+async function getJSON(path) {
+  const res = await fetch(API + path);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function getFeed(name) {
+  const res = await fetch(`${API}/mtgtfs/${name}.pb`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return readMessage(new Uint8Array(await res.arrayBuffer()))[2] || [];
+}
+
+const str = b => b ? new TextDecoder().decode(b[0]) : "";
+const msg = b => b ? readMessage(b[0]) : {};
+const departureLine = d => `${d.route_short_name} → ${d.description}: ${d.departure_text}${d.actual ? "" : " (scheduled)"}`;
+
+// Arrivals at a bus stop, by the number printed on its sign
+async function showStop(id) {
+  const mine = ++view;
+  show(`Stop ${id}`, [el("p", "Loading…")]);
+  try {
+    const data = await getJSON(`/nextrip/${encodeURIComponent(id)}`);
+    if (mine !== view) return;
+    const list = data.departures.slice(0, 8).map(d => el("p", departureLine(d)));
+    show(data.stops[0]?.description || `Stop ${id}`, list.length ? list : [el("p", "No upcoming departures.")]);
+  } catch (err) {
+    if (mine === view) show(`Stop ${id}`, [el("p", "Couldn't load that stop. Check the number.")]);
+  }
+}
+
+// Train stations: find each station's code once, then remember where they all are
+let stationCodes;
+async function findStationCodes() {
+  if (stationCodes) return stationCodes;
+  try { stationCodes = JSON.parse(localStorage.getItem("stations-v1")); } catch (e) {}
+  if (stationCodes) return stationCodes;
+  const found = [];
+  for (const route of ROUTES) {
+    for (const dir of [0, 1]) {
+      const places = await getJSON(`/nextrip/stops/${route.id}/${dir}`);
+      await Promise.all(places.map(async p => {
+        const path = `/nextrip/${route.id}/${dir}/${p.place_code}`;
+        const stop = (await getJSON(path)).stops?.[0];
+        if (stop) found.push({ path, lat: stop.latitude, lon: stop.longitude });
+      }));
+    }
+  }
+  stationCodes = found;
+  try { localStorage.setItem("stations-v1", JSON.stringify(found)); } catch (e) {}
+  return found;
+}
+
+async function showStation(feature) {
+  const mine = ++view;
+  const name = feature.properties.name, [lon, lat] = feature.geometry.coordinates;
+  show(name, [el("p", "Loading… (slower the first time)")]);
+  try {
+    const near = (await findStationCodes()).filter(s => Math.hypot((s.lon - lon) * M_LON, (s.lat - lat) * M_LAT) < 200);
+    const results = await Promise.all(near.map(s => getJSON(s.path)));
+    if (mine !== view) return;
+    const list = results.flatMap(r => r.departures.slice(0, 3)).sort((a, b) => a.departure_time - b.departure_time);
+    show(name, list.length ? list.map(d => el("p", departureLine(d))) : [el("p", "No upcoming departures.")]);
+  } catch (err) {
+    console.error(err);
+    if (mine === view) show(name, [el("p", "Couldn't load arrivals.")]);
+  }
+}
+
+// Ride-along: follow one vehicle and list its next stops
+async function ride(kind, key) {
+  const mine = ++view;
+  const source = kind === "bus" ? buses : vehicles;
+  let first = true;
+  while (mine === view) {
+    const v = source.get(key);
+    if (!v) return show("This trip is no longer reporting.", []);
+    const p = v.props;
+    const title = kind === "bus" ? `Bus ${busLabels[p.route] || p.route}` : `${p.name} ${p.direction}`;
+    const age = p.updated ? `Position ${Math.max(0, Math.round(Date.now() / 1000 - p.updated))}s old` : "";
+    map.easeTo({ center: v.to, ...(first ? { zoom: Math.max(map.getZoom(), 15.5), pitch: 60 } : {}) });
+    if (first) show(title, [el("p", "Loading next stops…")]);
+    first = false;
+    try {
+      const stops = await nextStops(p.trip);
+      if (mine !== view) return;
+      const destination = stops.find(x => x.destination)?.destination;
+      show(destination ? `${title} → ${destination}` : title, [el("p", age),
+        ...(stops.length ? stops.map(x => el("button", `${x.name}: ${x.when}`, () => showStop(x.id)))
+                         : [el("p", "No next-stop predictions for this trip.")])]);
+    } catch (err) {
+      console.error(err);
+      if (mine === view) show(title, [el("p", age), el("p", "Couldn't load next stops.")]);
+    }
+    await new Promise(done => setTimeout(done, REFRESH_MS));
+  }
+}
+
+async function nextStops(tripId) {
+  for (const entity of await getFeed("tripupdates")) {
+    const update = msg(readMessage(entity)[3]);
+    if (str(msg(update[1])[1]) !== tripId) continue;
+    const now = Date.now() / 1000;
+    const upcoming = (update[2] || []).map(raw => {
+      const s = readMessage(raw), when = msg(s[2])[2] || msg(s[3])[2];
+      return { id: str(s[4]), time: when ? when[0] : 0 };
+    }).filter(s => s.time > now - 15).slice(0, 3);
+    return Promise.all(upcoming.map(async s => {
+      if (!stopNames.has(s.id)) stopNames.set(s.id, await getJSON(`/nextrip/${s.id}`).catch(() => null));
+      const info = stopNames.get(s.id);
+      const minutes = Math.round((s.time - now) / 60);
+      return { id: s.id, name: info?.stops?.[0]?.description || `Stop ${s.id}`,
+               when: minutes < 1 ? "due" : `${minutes} min`,
+               destination: info?.departures?.find(d => d.trip_id === tripId)?.description };
+    }));
+  }
+  return [];
+}
+
+// Service alerts
+let alerts = null;
+async function loadAlerts() {
+  try {
+    const now = Date.now() / 1000;
+    alerts = (await getFeed("alerts")).flatMap(entity => {
+      const a = msg(readMessage(entity)[5]);
+      const periods = (a[1] || []).map(readMessage);
+      if (periods.length && !periods.some(t => (t[1]?.[0] || 0) <= now && (!t[2] || t[2][0] >= now))) return [];
+      const routes = [...new Set((a[5] || []).map(x => str(readMessage(x)[2])).filter(Boolean))];
+      return [{ routes, title: str(msg(msg(a[10])[1])[1]), detail: str(msg(msg(a[11])[1])[1]) }];
+    });
+    document.getElementById("alertButton").textContent = `Alerts (${alerts.length})`;
+  } catch (err) {
+    console.error(err);
+  }
+  setTimeout(loadAlerts, 120000);
+}
+
+function showAlerts() {
+  view++;
+  const isTrain = a => a.routes.some(id => ROUTES.some(r => r.id === id));
+  const list = [...(alerts || [])].sort((a, b) => isTrain(b) - isTrain(a)).map(a =>
+    el("p", `${a.routes.map(id => busLabels[id] || id).join(", ") || "General"}: ${a.title}. ${a.detail}`));
+  show("Service alerts", alerts ? (list.length ? list : [el("p", "No active alerts.")])
+                                : [el("p", "Alerts haven't loaded.")]);
+}
+
+// Forms
+function ask(title, placeholder, buttonText, submit) {
+  view++;
+  const input = document.createElement("input");
+  input.placeholder = placeholder;
+  const go = () => { if (input.value.trim()) submit(input.value.trim()); };
+  input.onkeydown = e => { if (e.key === "Enter") go(); };
+  show(title, [input, el("button", buttonText, go)]);
+}
+
+document.getElementById("stopButton").onclick = () =>
+  ask("Arrivals at a bus stop", "Stop number from the sign", "Show arrivals", showStop);
+document.getElementById("alertButton").onclick = showAlerts;
+// Door-to-door directions are handed to Google Maps, starting from your current location
+document.getElementById("goButton").onclick = () =>
+  ask("Door-to-door transit directions", "Where to? Address or place", "Open in Google Maps", place =>
+    window.open(`https://www.google.com/maps/dir/?api=1&travelmode=transit&destination=${encodeURIComponent(place + ", Minnesota")}`, "_blank"));
+loadAlerts();
 
 map.on("load", () => {
   addTrackLayers(); // added first so trains draw on top
@@ -392,21 +585,12 @@ map.on("load", () => {
     paint: { "circle-radius": 9, "circle-color": ["get", "color"],
              "circle-stroke-color": "#fff", "circle-stroke-width": 3 },
   });
-  map.on("click", "vehicles", e => {
-    const p = e.features[0].properties;
-    const age = Math.max(0, Math.round(Date.now() / 1000 - p.updated));
-    new maplibregl.Popup()
-      .setLngLat(e.features[0].geometry.coordinates)
-      .setText(`${p.name} ${p.direction} · reported ${age}s ago`)
-      .addTo(map);
-  });
+  map.on("click", "vehicles", e => ride("train", e.features[0].properties.key));
   map.on("mouseenter", "vehicles", () => map.getCanvas().style.cursor = "pointer");
   map.on("mouseleave", "vehicles", () => map.getCanvas().style.cursor = "");
   add3DLayer("trains-3d", ["get", "color"], 3.8);
-  map.on("click", "trains-3d", e => {
-    const p = e.features[0].properties;
-    new maplibregl.Popup().setLngLat(e.lngLat).setText(`${p.name} ${p.direction}`).addTo(map);
-  });
+  map.on("click", "trains-3d", e => ride("train", e.features[0].properties.key));
+  map.on("click", "stations", e => showStation(e.features[0]));
   refresh();
   draw();
 });
