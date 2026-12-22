@@ -41,6 +41,10 @@ const map = new maplibregl.Map({
   bearing: -15,
 });
 map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
+map.addControl(new maplibregl.GeolocateControl({ // the "find me" button
+  positionOptions: { enableHighAccuracy: true },
+  fitBoundsOptions: { maxZoom: 15 },
+}));
 
 function position(v, now) {
   const t = Math.min(1, (now - v.start) / GLIDE_MS);
@@ -89,14 +93,16 @@ async function refresh() {
 
 function draw() {
   const now = performance.now();
-  map.getSource("vehicles").setData({
-    type: "FeatureCollection",
-    features: [...vehicles.values()].map(v => ({
-      type: "Feature",
-      geometry: { type: "Point", coordinates: position(v, now) },
-      properties: v.props,
-    })),
-  });
+  const dots = [], cars = [];
+  for (const v of vehicles.values()) {
+    const at = position(v, now);
+    const near = snap(at, v.props.color);
+    const point = near ? near.point : at;
+    dots.push({ type: "Feature", geometry: { type: "Point", coordinates: point }, properties: v.props });
+    if (inView(point)) cars.push(...trainCars(point, v.props));
+  }
+  map.getSource("vehicles").setData(collection(dots));
+  map.getSource("trains-3d").setData(collection(cars));
   setTimeout(draw, 100);
 }
 
@@ -122,6 +128,7 @@ async function loadTracks() {
     if (!data.lines.features.length) throw new Error("No track data returned");
     try { localStorage.setItem("tracks-v1", JSON.stringify(data)); } catch (e) {}
   }
+  indexTracks(data.lines);
   map.getSource("tracks").setData(data.lines);
   map.getSource("stations").setData(data.stations);
 }
@@ -142,7 +149,6 @@ async function showTracks(attempt = 1) {
 
 function buildTracks(elements) {
   const lines = [], stations = [], stopIds = new Set(), names = new Set();
-  const collection = features => ({ type: "FeatureCollection", features });
   for (const rel of elements.filter(e => e.type === "relation")) {
     const label = `${rel.tags.name || ""} ${rel.tags.ref || ""}`;
     const route = ROUTES.find(r => label.includes(r.name.split(" ")[0]));
@@ -184,6 +190,80 @@ function addTrackLayers() {
     paint: { "text-color": "#222", "text-halo-color": "#fff", "text-halo-width": 2 } });
 }
 
+// ---- 3D vehicles: flat footprints pushed up into boxes, shown when zoomed in ----
+const ZOOM_3D = 14;
+const SCALE = 1.4; // drawn a bit larger than life so they're easy to see
+const M_LAT = 110540, M_LON = 111320 * Math.cos(45 * Math.PI / 180); // meters per degree here
+let trackSegments = [];
+
+function indexTracks(lines) {
+  trackSegments = lines.features.flatMap(f => f.geometry.coordinates.slice(1).map((b, i) =>
+    ({ a: f.geometry.coordinates[i], b, color: f.properties.color })));
+}
+
+// Closest point on this line's track, and which way the track runs there (radians from north)
+function snap(point, color) {
+  let best = null;
+  for (const s of trackSegments) {
+    if (s.color !== color) continue;
+    const dx = (s.b[0] - s.a[0]) * M_LON, dy = (s.b[1] - s.a[1]) * M_LAT;
+    const px = (point[0] - s.a[0]) * M_LON, py = (point[1] - s.a[1]) * M_LAT;
+    const t = Math.max(0, Math.min(1, (px * dx + py * dy) / (dx * dx + dy * dy || 1)));
+    const distance = Math.hypot(px - t * dx, py - t * dy);
+    if (!best || distance < best.distance) {
+      best = { distance, heading: Math.atan2(dx, dy),
+               point: [s.a[0] + t * (s.b[0] - s.a[0]), s.a[1] + t * (s.b[1] - s.a[1])] };
+    }
+  }
+  return best && best.distance < 100 ? best : null;
+}
+
+const offset = ([lon, lat], heading, forward, right = 0) => [
+  lon + (forward * Math.sin(heading) + right * Math.cos(heading)) / M_LON,
+  lat + (forward * Math.cos(heading) - right * Math.sin(heading)) / M_LAT,
+];
+
+function box(center, heading, length, width, properties) {
+  const l = length * SCALE / 2, w = width * SCALE / 2;
+  const ring = [[l, -w], [l, w], [-l, w], [-l, -w], [l, -w]].map(([f, r]) => offset(center, heading, f, r));
+  return { type: "Feature", geometry: { type: "Polygon", coordinates: [ring] }, properties };
+}
+
+// Three cars, each placed on the track so the train bends around curves
+function trainCars(point, props) {
+  const here = snap(point, props.color);
+  const heading = here ? here.heading : 0;
+  return [-1, 0, 1].map(i => {
+    const guess = offset(here ? here.point : point, heading, i * 28 * SCALE);
+    const car = snap(guess, props.color);
+    return box(car ? car.point : guess, car ? car.heading : heading, 27, 3, props);
+  });
+}
+
+function inView(point) {
+  return map.getZoom() >= ZOOM_3D && map.getBounds().contains(point);
+}
+
+const collection = features => ({ type: "FeatureCollection", features });
+
+function add3DLayer(id, color, height) {
+  map.addSource(id, { type: "geojson", data: collection([]) });
+  map.addLayer({ id, type: "fill-extrusion", source: id, minzoom: ZOOM_3D,
+    paint: { "fill-extrusion-color": color, "fill-extrusion-height": height * SCALE } });
+}
+
+function rapidName(route) {
+  const match = /METRO (\w+) Line/i.exec(busLabels[route] || "");
+  return match ? match[1] : null;
+}
+
+function busStyle(route) {
+  const rapid = rapidName(route);
+  const color = !rapid ? "#e4572e"
+    : { Orange: "#f28c00", Red: "#d6002a", Gold: "#c99700" }[rapid] || "#7b2d8e";
+  return { color, label: rapid || route };
+}
+
 // ---- Buses: one download covers every vehicle (GTFS-realtime, a compact binary format) ----
 const BUS_URL = "https://svc.metrotransit.org/mtgtfs/vehiclepositions.pb";
 const buses = new Map();
@@ -221,7 +301,7 @@ function decodeVehicles(bytes) {
     const v = sub(e[4]), trip = sub(v[1]), pos = sub(v[2]), bus = sub(v[8]);
     if (!pos[1] || !pos[2]) return [];
     return [{ id: text(bus[1]) || text(e[1]), route: text(trip[5]),
-              lat: float(pos[1]), lon: float(pos[2]), updated: v[5] ? v[5][0] : null }];
+              lat: float(pos[1]), lon: float(pos[2]), bearing: pos[3] ? float(pos[3]) : 0, updated: v[5] ? v[5][0] : null }];
   });
 }
 
@@ -241,7 +321,11 @@ async function refreshBuses() {
         if (ROUTES.some(r => r.id === b.route)) continue; // trains are drawn already
         const to = [b.lon, b.lat], old = buses.get(b.id);
         seen.add(b.id);
-        buses.set(b.id, { from: old ? position(old, now) : to, to, start: now,
+        // use the reported compass bearing, or else the direction it just moved
+        const dx = old ? (to[0] - old.to[0]) * M_LON : 0, dy = old ? (to[1] - old.to[1]) * M_LAT : 0;
+        const heading = b.bearing ? b.bearing * Math.PI / 180
+          : Math.hypot(dx, dy) > 8 ? Math.atan2(dx, dy) : old ? old.heading : 0;
+        buses.set(b.id, { heading, from: old ? position(old, now) : to, to, start: now,
           props: { route: b.route, updated: b.updated } });
       }
       for (const id of buses.keys()) if (!seen.has(id)) buses.delete(id);
@@ -256,32 +340,43 @@ async function refreshBuses() {
 
 function drawBuses() {
   const now = performance.now();
-  map.getSource("buses").setData({
-    type: "FeatureCollection",
-    features: [...buses.values()].map(b => ({
-      type: "Feature",
-      geometry: { type: "Point", coordinates: position(b, now) },
-      properties: b.props,
-    })),
-  });
+  const dots = [], boxes = [];
+  for (const b of buses.values()) {
+    const at = position(b, now);
+    const props = { ...b.props, ...busStyle(b.props.route) };
+    dots.push({ type: "Feature", geometry: { type: "Point", coordinates: at }, properties: props });
+    if (inView(at)) boxes.push(box(at, b.heading, rapidName(b.props.route) ? 18 : 12, 2.8, props));
+  }
+  map.getSource("buses").setData(collection(dots));
+  map.getSource("buses-3d").setData(collection(boxes));
   setTimeout(drawBuses, 200);
 }
 
 function addBusLayer() {
   map.addSource("buses", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
-  map.addLayer({ id: "buses", type: "circle", source: "buses",
+  map.addLayer({ id: "buses", type: "circle", source: "buses", maxzoom: ZOOM_3D,
     paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 15, 8],
-             "circle-color": "#e4572e", "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
-  map.on("click", "buses", e => {
-    const p = e.features[0].properties;
-    const age = p.updated ? ` · reported ${Math.max(0, Math.round(Date.now() / 1000 - p.updated))}s ago` : "";
-    new maplibregl.Popup()
-      .setLngLat(e.features[0].geometry.coordinates)
-      .setText(`Bus ${busLabels[p.route] || p.route || "(route unknown)"}${age}`)
-      .addTo(map);
+             "circle-color": ["get", "color"], "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
+  add3DLayer("buses-3d", ["get", "color"], 3.2);
+  map.addLayer({ id: "bus-labels", type: "symbol", source: "buses", minzoom: 13,
+    layout: { "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 13,
+              "text-offset": [0, -1.4] },
+    paint: { "text-color": "#222", "text-halo-color": "#fff", "text-halo-width": 2 } });
+  for (const layer of ["buses", "buses-3d"]) {
+    map.on("click", layer, e => {
+      const p = e.features[0].properties;
+      const age = p.updated ? ` · reported ${Math.max(0, Math.round(Date.now() / 1000 - p.updated))}s ago` : "";
+      new maplibregl.Popup()
+        .setLngLat(e.lngLat)
+        .setText(`Bus ${busLabels[p.route] || p.route || "(route unknown)"}${age}`)
+        .addTo(map);
+    });
+  }
+  document.getElementById("showBuses").addEventListener("change", e => {
+    for (const layer of ["buses", "buses-3d", "bus-labels"]) {
+      map.setLayoutProperty(layer, "visibility", e.target.checked ? "visible" : "none");
+    }
   });
-  document.getElementById("showBuses").addEventListener("change", e =>
-    map.setLayoutProperty("buses", "visibility", e.target.checked ? "visible" : "none"));
 }
 
 map.on("load", () => {
@@ -293,7 +388,7 @@ map.on("load", () => {
   drawBuses();
   map.addSource("vehicles", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
   map.addLayer({
-    id: "vehicles", type: "circle", source: "vehicles",
+    id: "vehicles", type: "circle", source: "vehicles", maxzoom: ZOOM_3D,
     paint: { "circle-radius": 9, "circle-color": ["get", "color"],
              "circle-stroke-color": "#fff", "circle-stroke-width": 3 },
   });
@@ -307,6 +402,11 @@ map.on("load", () => {
   });
   map.on("mouseenter", "vehicles", () => map.getCanvas().style.cursor = "pointer");
   map.on("mouseleave", "vehicles", () => map.getCanvas().style.cursor = "");
+  add3DLayer("trains-3d", ["get", "color"], 3.8);
+  map.on("click", "trains-3d", e => {
+    const p = e.features[0].properties;
+    new maplibregl.Popup().setLngLat(e.lngLat).setText(`${p.name} ${p.direction}`).addTo(map);
+  });
   refresh();
   draw();
 });
