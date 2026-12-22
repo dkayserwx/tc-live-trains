@@ -246,15 +246,15 @@ const offset = ([lon, lat], heading, forward, right = 0) => [
   lat + (forward * Math.cos(heading) - right * Math.sin(heading)) / M_LAT,
 ];
 
-// An arrowhead drawn just ahead of a dot, rotated to the direction of travel
+// A large white arrow inside each dot, rotated to the direction of travel
 function addArrows(id, source, size) {
   if (!map.hasImage("arrow")) {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 64;
     const c = canvas.getContext("2d");
-    c.beginPath(); c.moveTo(32, 3); c.lineTo(45, 22); c.lineTo(19, 22); c.closePath();
-    c.lineWidth = 5; c.lineJoin = "round"; c.strokeStyle = "#fff"; c.stroke();
-    c.fillStyle = "#111"; c.fill();
+    c.beginPath(); c.moveTo(32, 8); c.lineTo(52, 52); c.lineTo(32, 41); c.lineTo(12, 52); c.closePath();
+    c.lineWidth = 6; c.lineJoin = "round"; c.strokeStyle = "#111"; c.stroke();
+    c.fillStyle = "#fff"; c.fill();
     map.addImage("arrow", c.getImageData(0, 0, 64, 64), { pixelRatio: 2 });
   }
   map.addLayer({ id, type: "symbol", source, maxzoom: ZOOM_3D, filter: ["has", "course"],
@@ -402,9 +402,9 @@ function drawBuses() {
 function addBusLayer() {
   map.addSource("buses", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
   map.addLayer({ id: "buses", type: "circle", source: "buses", maxzoom: ZOOM_3D,
-    paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 15, 8],
+    paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 7, 14, 12],
              "circle-color": ["get", "color"], "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
-  addArrows("bus-arrows", "buses", ["interpolate", ["linear"], ["zoom"], 10, 0.5, 14, 1]);
+  addArrows("bus-arrows", "buses", ["interpolate", ["linear"], ["zoom"], 10, 0.5, 14, 0.9]);
   add3DLayer("buses-3d", ["get", "color"], 3.2);
   map.addLayer({ id: "bus-labels", type: "symbol", source: "buses", minzoom: 13,
     layout: { "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 13,
@@ -614,13 +614,13 @@ map.on("load", () => {
   map.addSource("vehicles", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
   map.addLayer({
     id: "vehicles", type: "circle", source: "vehicles", maxzoom: ZOOM_3D,
-    paint: { "circle-radius": 9, "circle-color": ["get", "color"],
+    paint: { "circle-radius": 14, "circle-color": ["get", "color"],
              "circle-stroke-color": "#fff", "circle-stroke-width": 3 },
   });
   map.on("click", "vehicles", e => ride("train", e.features[0].properties.key));
   map.on("mouseenter", "vehicles", () => map.getCanvas().style.cursor = "pointer");
   map.on("mouseleave", "vehicles", () => map.getCanvas().style.cursor = "");
-  addArrows("train-arrows", "vehicles", 1.4);
+  addArrows("train-arrows", "vehicles", 1);
   add3DLayer("trains-3d", ["get", "color"], 3.8);
   map.on("click", "trains-3d", e => ride("train", e.features[0].properties.key));
   map.on("click", "stations", e => showStation(e.features[0]));
