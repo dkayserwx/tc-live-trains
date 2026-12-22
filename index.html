@@ -405,51 +405,62 @@ function drawBuses() {
   setTimeout(drawBuses, 500);
 }
 
-// Loaded only when first needed, because it's a big download
+// Road shapes are downloaded once each, even when many routes share them
+async function fetchBusLines(filter) {
+  const query = `[out:json][timeout:60];rel[route=bus]${filter}(44.7,-93.6,45.2,-92.9)->.r;.r out body;way(r.r);out skel geom;`;
+  const res = await fetch("https://overpass-api.de/api/interpreter", { method: "POST",
+    body: new URLSearchParams({ data: query }), signal: AbortSignal.timeout(75000) });
+  if (!res.ok) throw new Error(`server busy (HTTP ${res.status})`);
+  const data = buildBusLines((await res.json()).elements);
+  if (!data.features.length) throw new Error("no lines found");
+  return data;
+}
+
+// every bus line: loaded only when first needed, because it's a big download
 let busLines;
 function loadBusLines() {
   return busLines ||= (async () => {
     const note = document.getElementById("lineNote");
+    const started = Date.now();
+    const timer = setInterval(() => note.textContent = `(loading… ${Math.round((Date.now() - started) / 1000)}s)`, 1000);
     note.textContent = "(loading…)";
     try {
-      const res = await fetch("https://overpass-api.de/api/interpreter", { method: "POST",
-        body: new URLSearchParams({ data: "[out:json][timeout:90];rel[route=bus](44.7,-93.6,45.2,-92.9);out geom;" }) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = buildBusLines((await res.json()).elements);
-      if (!data.features.length) throw new Error("No bus lines returned");
-      map.getSource("bus-lines").setData(data);
-      map.getSource("bus-line-picked").setData(data);
+      map.getSource("bus-lines").setData(await fetchBusLines(""));
       note.textContent = "";
     } catch (err) {
       console.error(err);
-      note.textContent = "(couldn't load, tap again)";
+      note.textContent = `(failed: ${err.message}. Uncheck and check to retry)`;
       busLines = null;
+    } finally {
+      clearInterval(timer);
     }
   })();
 }
 
-// one line per stretch of road, tagged with every route that uses it
+// one line per stretch of road
 function buildBusLines(elements) {
-  const ways = new Map();
-  for (const rel of elements) {
-    const rapid = /(\w+) Line/.exec(rel.tags?.name || "")?.[1];
-    const names = [rel.tags?.ref, rapid].filter(Boolean);
-    for (const m of rel.members || []) {
-      if (m.type !== "way" || m.role.startsWith("platform") || !m.geometry) continue;
-      if (!ways.has(m.ref)) ways.set(m.ref, { points: m.geometry.map(g => [g.lon, g.lat]), names: new Set() });
-      names.forEach(n => ways.get(m.ref).names.add(n));
-    }
-  }
-  return collection([...ways.values()].map(w => ({ type: "Feature",
-    geometry: { type: "LineString", coordinates: w.points },
-    properties: { routes: `|${[...w.names].join("|")}|` } })));
+  const used = new Set(elements.filter(e => e.type === "relation")
+    .flatMap(r => r.members.filter(m => m.type === "way" && !m.role.startsWith("platform")).map(m => m.ref)));
+  return collection(elements.filter(e => e.type === "way" && used.has(e.id) && e.geometry).map(w => ({
+    type: "Feature", properties: {},
+    geometry: { type: "LineString", coordinates: w.geometry.map(g => [g.lon, g.lat]) } })));
 }
 
-// highlight the line of the bus being followed (null clears it)
-function pickBusLine(route) {
-  const name = route ? rapidName(route) || route : "none";
-  map.setFilter("bus-line-picked", ["in", `|${name}|`, ["get", "routes"]]);
-  if (route) loadBusLines();
+// highlight the line of the bus being followed (null clears it); one route is a quick download
+const routeLines = new Map();
+let pickedRoute = null;
+async function pickBusLine(route) {
+  pickedRoute = route;
+  map.getSource("bus-line-picked").setData(collection([]));
+  if (!route) return;
+  const rapid = rapidName(route);
+  const filter = rapid ? `[name~"${rapid} Line"]` : `[ref="${String(route).replace(/[^A-Za-z0-9]/g, "")}"]`;
+  try {
+    if (!routeLines.has(route)) routeLines.set(route, await fetchBusLines(filter));
+    if (pickedRoute === route) map.getSource("bus-line-picked").setData(routeLines.get(route));
+  } catch (err) {
+    console.error("Route line didn't load:", err);
+  }
 }
 
 function addBusLineLayers() {
@@ -457,7 +468,6 @@ function addBusLineLayers() {
   map.addLayer({ id: "bus-lines", type: "line", source: "bus-lines", layout: { visibility: "none" },
     paint: { "line-color": "#e4572e", "line-width": 1.5, "line-opacity": 0.55 } });
   map.addLayer({ id: "bus-line-picked", type: "line", source: "bus-line-picked",
-    filter: ["in", "|none|", ["get", "routes"]],
     paint: { "line-color": "#d81b60", "line-width": 5, "line-opacity": 0.8 } });
   document.getElementById("showLines").addEventListener("change", e => {
     map.setLayoutProperty("bus-lines", "visibility", e.target.checked ? "visible" : "none");
