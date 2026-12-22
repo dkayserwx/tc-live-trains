@@ -10,7 +10,8 @@
   #busToggle { position: absolute; left: 10px; bottom: 30px; padding: 8px 12px; background: #fff;
     color: #222; border-radius: 8px; font: 14px system-ui, sans-serif;
     box-shadow: 0 1px 6px rgba(0,0,0,.25); }
-  #menu { position: absolute; left: 10px; top: 76px; display: flex; gap: 6px; }
+  #menu { position: absolute; left: 10px; right: 60px; top: 76px; display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none; }
+  #menu button { pointer-events: auto; }
   #menu button, #panel button { font: 14px system-ui, sans-serif; color: #222; background: #fff;
     border: 1px solid #ccc; border-radius: 8px; padding: 8px 12px; }
   #panel { position: absolute; right: 10px; bottom: 40px; width: min(320px, calc(100% - 40px));
@@ -38,6 +39,9 @@
   <button id="stopButton">Stop #</button>
   <button id="alertButton">Alerts</button>
   <button id="goButton">Directions</button>
+  <button id="filterButton">Routes</button>
+  <button id="favButton">Favorites</button>
+  <button id="nearButton">Near me</button>
 </div>
 <div id="panel" hidden></div>
 <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
@@ -350,6 +354,7 @@ function drawBuses() {
   const now = performance.now();
   const dots = [], boxes = [], arrows = [];
   for (const b of buses.values()) {
+    if (!routeWanted(b.props.route)) continue;
     const at = position(b, now);
     const props = { ...b.props, ...busStyle(b.props.route) };
     if (b.heading != null) arrows.push(arrow(at, b.heading, busRadius()));
@@ -390,7 +395,9 @@ function loadBusStops() {
     try {
       const res = await fetch("bus-stops.json");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      map.getSource("bus-stops").setData(await res.json());
+      const data = await res.json();
+      map.getSource("bus-stops").setData(data);
+      return data;
     } catch (err) {
       console.error("Bus stops didn't load:", err);
       busStops = null;
@@ -421,6 +428,7 @@ function addBusStopLayers() {
 
 // highlight the line of the bus being followed (null clears it)
 function pickBusLine(route) {
+  pickedRoute = route;
   map.setFilter("bus-stops-picked", ["in", `|${route || "none"}|`, ["get", "routes"]]);
   if (route) loadBusStops();
   map.setFilter("bus-line-picked", ["==", ["get", "route"], route || "none"]);
@@ -549,7 +557,9 @@ async function showStop(id) {
     const data = await getJSON(`/nextrip/${encodeURIComponent(id)}`);
     if (mine !== view) return;
     const list = data.departures.slice(0, 8).map(d => departureRow(d, data.stops[0], () => showStop(id)));
-    show(data.stops[0]?.description || `Stop ${id}`, list.length ? list : [el("p", "No upcoming departures.")]);
+    const name = data.stops[0]?.description || `Stop ${id}`;
+    show(name, [favoriteButton({ id: String(id), name }, () => showStop(id)),
+      ...(list.length ? list : [el("p", "No upcoming departures.")])]);
   } catch (err) {
     if (mine === view) show(`Stop ${id}`, [el("p", "Couldn't load that stop. Check the number.")]);
   }
@@ -587,7 +597,8 @@ async function showStation(feature) {
     if (mine !== view) return;
     const list = results.flatMap(r => r.departures.slice(0, 3).map(d => ({ ...d, stop: r.stops[0] })))
       .sort((a, b) => a.departure_time - b.departure_time);
-    show(name, list.length ? list.map(d => departureRow(d, d.stop, () => showStation(feature))) : [el("p", "No upcoming departures.")]);
+    show(name, [favoriteButton({ station: true, name, at: [lon, lat] }, () => showStation(feature)),
+      ...(list.length ? list.map(d => departureRow(d, d.stop, () => showStation(feature))) : [el("p", "No upcoming departures.")])]);
   } catch (err) {
     console.error(err);
     if (mine === view) show(name, [el("p", "Couldn't load arrivals.")]);
@@ -690,6 +701,94 @@ document.getElementById("alertButton").onclick = showAlerts;
 document.getElementById("goButton").onclick = () =>
   ask("Door-to-door transit directions", "Where to? Address or place", "Open in Google Maps", place =>
     window.open(`https://www.google.com/maps/dir/?api=1&travelmode=transit&destination=${encodeURIComponent(place + ", Minnesota")}`, "_blank"));
+// ---- Saved settings on this device ----
+const saved = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; } };
+const save = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {} };
+
+// Favorites
+let favorites = saved("favorites-v1", []);
+const sameStop = (a, b) => (a.station ? b.station && a.name === b.name : !b.station && a.id === b.id);
+
+function favoriteButton(stop, reopen) {
+  const has = favorites.some(f => sameStop(f, stop));
+  return el("button", has ? "★ Saved (tap to remove)" : "☆ Save to favorites", () => {
+    favorites = has ? favorites.filter(f => !sameStop(f, stop)) : [...favorites, stop];
+    save("favorites-v1", favorites);
+    reopen();
+  });
+}
+
+const openSaved = f => f.station
+  ? showStation({ properties: { name: f.name }, geometry: { coordinates: f.at } })
+  : showStop(f.id);
+
+function showFavorites() {
+  view++;
+  pickBusLine(null);
+  show("Favorite stops", favorites.length ? favorites.map(f => el("button", f.name, () => openSaved(f)))
+    : [el("p", "Nothing saved yet. Open a stop or station and tap ☆.")]);
+}
+
+// Stops near me
+async function showNearby() {
+  const mine = ++view;
+  show("Stops near you", [el("p", "Finding you…")]);
+  try {
+    const [here, busData, railData] = await Promise.all([
+      new Promise((ok, no) => navigator.geolocation.getCurrentPosition(ok, no, { enableHighAccuracy: true, timeout: 15000 })),
+      loadBusStops(),
+      fetch("tracks.json").then(r => r.json()),
+    ]);
+    if (mine !== view) return;
+    const lon = here.coords.longitude, lat = here.coords.latitude;
+    const all = [
+      ...railData.stations.features.map(f => ({ station: true, name: f.properties.name, at: f.geometry.coordinates })),
+      ...(busData?.features || []).map(f => ({ id: f.properties.id, name: f.properties.name, at: f.geometry.coordinates,
+        routes: f.properties.routes.split("|").filter(Boolean).map(r => rapidName(r) || r).join(", ") })),
+    ];
+    for (const x of all) x.feet = Math.hypot((x.at[0] - lon) * M_LON, (x.at[1] - lat) * M_LAT) * 3.281;
+    const near = all.sort((a, b) => a.feet - b.feet).slice(0, 8);
+    show("Stops near you", near.map(x => el("button",
+      `${x.name} (${x.station ? "train" : x.routes}) · ${x.feet < 1000 ? Math.round(x.feet) + " ft" : (x.feet / 5280).toFixed(1) + " mi"}`,
+      () => { map.easeTo({ center: x.at, zoom: 16 }); openSaved(x); })));
+    map.easeTo({ center: [lon, lat], zoom: 16 });
+  } catch (err) {
+    console.error(err);
+    if (mine === view) show("Stops near you", [el("p", "Couldn't get your location or the stop list. Check that location is allowed.")]);
+  }
+}
+
+// Route filter
+let wantedRoutes = saved("routes-v1", []); // for example ["4", "46", "A"]
+const routeWanted = route => !wantedRoutes.length || route === pickedRoute ||
+  wantedRoutes.includes(String(rapidName(route) || route).toUpperCase());
+let pickedRoute = null;
+
+function applyRouteFilter() {
+  const rapidIds = Object.keys(busLabels).filter(id => wantedRoutes.includes((rapidName(id) || "").toUpperCase()));
+  const ids = [...wantedRoutes, ...rapidIds];
+  const on = wantedRoutes.length > 0;
+  map.setFilter("bus-lines", on ? ["in", ["get", "route"], ["literal", ids]] : null);
+  map.setFilter("bus-stops", on ? ["any", ...ids.map(id => ["in", `|${id}|`, ["get", "routes"]])] : null);
+  map.setLayoutProperty("bus-lines", "visibility",
+    on || document.getElementById("showLines").checked ? "visible" : "none");
+  if (on) loadBusLines();
+  document.getElementById("filterButton").textContent = on ? `Routes: ${wantedRoutes.join(", ")}` : "Routes";
+}
+
+function setRoutes(text) {
+  wantedRoutes = text.toUpperCase().split(/[\s,]+/).filter(Boolean);
+  save("routes-v1", wantedRoutes);
+  applyRouteFilter();
+  closePanel();
+}
+
+document.getElementById("filterButton").onclick = () => {
+  ask("Show only these bus routes", "For example: 4, 46, A", "Apply", setRoutes);
+  panel.append(el("button", "Show all routes", () => setRoutes("")));
+};
+document.getElementById("favButton").onclick = showFavorites;
+document.getElementById("nearButton").onclick = showNearby;
 loadAlerts();
 
 map.on("load", () => {
@@ -698,7 +797,7 @@ map.on("load", () => {
   addBusStopLayers();
   showTracks();
   addBusLayer(); // before trains, so trains stay on top
-  loadBusLabels().catch(console.error);
+  loadBusLabels().catch(console.error).then(applyRouteFilter);
   refreshBuses();
   drawBuses();
   map.addSource("vehicles", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
