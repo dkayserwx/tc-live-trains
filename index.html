@@ -42,6 +42,8 @@
   <button id="filterButton">Routes</button>
   <button id="favButton">Favorites</button>
   <button id="nearButton">Near me</button>
+  <button id="microButton">Metro Micro</button>
+  <button id="changeButton">Changes</button>
 </div>
 <div id="panel" hidden></div>
 <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
@@ -269,7 +271,11 @@ function rapidName(route) {
   return match ? match[1] : null;
 }
 
+const isMVTA = route => String(route).startsWith("MV:");
+const busTitle = route => isMVTA(route) ? `MVTA bus ${route.slice(3)}` : `Bus ${busLabels[route] || route}`;
+
 function busStyle(route) {
+  if (isMVTA(route)) return { color: "#00897b", label: route.slice(3) };
   const rapid = rapidName(route);
   const color = !rapid ? "#e4572e"
     : { Orange: "#f28c00", Red: "#d6002a", Gold: "#c99700" }[rapid] || "#7b2d8e";
@@ -278,6 +284,7 @@ function busStyle(route) {
 
 // ---- Buses: one download covers every vehicle (GTFS-realtime, a compact binary format) ----
 const BUS_URL = "https://svc.metrotransit.org/mtgtfs/vehiclepositions.pb";
+const MVTA_URL = "https://srv.mvta.com/infoPoint/GTFS-realtime.ashx?&Type=VehiclePosition";
 const buses = new Map();
 const busLabels = {};
 
@@ -328,6 +335,14 @@ async function refreshBuses() {
       const res = await fetch(BUS_URL, { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const list = decodeVehicles(new Uint8Array(await res.arrayBuffer()));
+      let mvtaDown = false;
+      try {
+        const other = await fetch(MVTA_URL, { cache: "no-store", signal: AbortSignal.timeout(4000) });
+        if (!other.ok) throw new Error(`HTTP ${other.status}`);
+        for (const b of decodeVehicles(new Uint8Array(await other.arrayBuffer()))) {
+          list.push({ ...b, id: `mv${b.id}`, route: `MV:${b.route}`, trip: `MV:${b.trip}` });
+        }
+      } catch (err) { mvtaDown = true; console.error("MVTA:", err); }
       const now = performance.now(), seen = new Set();
       for (const b of list) {
         if (ROUTES.some(r => r.id === b.route)) continue; // trains are drawn already
@@ -341,7 +356,7 @@ async function refreshBuses() {
           props: { key: b.id, trip: b.trip, route: b.route, updated: b.updated } });
       }
       for (const id of buses.keys()) if (!seen.has(id)) buses.delete(id);
-      document.getElementById("busCount").textContent = `(${buses.size})`;
+      document.getElementById("busCount").textContent = `(${buses.size}${mvtaDown ? ", no MVTA" : ""})`;
     }
   } catch (err) {
     console.error(err);
@@ -357,6 +372,8 @@ function drawBuses() {
     if (!routeWanted(b.props.route)) continue;
     const at = position(b, now);
     const props = { ...b.props, ...busStyle(b.props.route) };
+    const to_ = headsigns.names[headsigns.trips[b.props.trip]];
+    if (to_ && map.getZoom() >= 14) props.label += ` → ${to_}`;
     if (b.heading != null) arrows.push(arrow(at, b.heading, busRadius()));
     dots.push({ type: "Feature", geometry: { type: "Point", coordinates: at }, properties: props });
     if (inView(at)) boxes.push(box(at, b.heading || 0, rapidName(b.props.route) ? 18 : 12, 2.8, props, b.heading != null));
@@ -377,6 +394,8 @@ function loadBusLines() {
       const res = await fetch("bus-lines.geojson");
       if (!res.ok) throw new Error(res.status === 404 ? "bus-lines.geojson not found" : `HTTP ${res.status}`);
       const data = await res.json();
+      const extra = await fetch("mvta-lines.json").then(r => r.ok ? r.json() : null).catch(() => null);
+      if (extra) data.features.push(...extra.features);
       map.getSource("bus-lines").setData(data);
       map.getSource("bus-line-picked").setData(data);
       note.textContent = "";
@@ -507,6 +526,24 @@ const departureLine = d => `${d.route_short_name} → ${d.description}: ${d.depa
 // Tap an arrival to see where that bus or train is compared with the stop
 const departureRow = (d, stop, back) => el("button", departureLine(d), () => locate(d, stop, back));
 
+// Late or early: compare the predicted time with the schedule
+const scheduleFiles = new Map();
+async function lateness(route, trip, stopId, predicted) {
+  const name = String(route).replace(/[^A-Za-z0-9_-]/g, "");
+  if (!scheduleFiles.has(name)) {
+    scheduleFiles.set(name, fetch(`sched/${name}.json`).then(r => r.ok ? r.json() : null).catch(() => null));
+  }
+  const planned = (await scheduleFiles.get(name))?.[trip]?.[stopId];
+  if (planned == null || !predicted) return "";
+  const [h, m, sec] = new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", hourCycle: "h23",
+    hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(predicted * 1000)).split(":").map(Number);
+  let diff = (h * 3600 + m * 60 + sec - planned) % 86400;
+  if (diff > 43200) diff -= 86400;
+  if (diff < -43200) diff += 86400;
+  const minutes = Math.round(Math.abs(diff) / 60);
+  return diff > 90 ? `${minutes} min late` : diff < -60 ? `${minutes} min early` : "on time";
+}
+
 // how many stops the vehicle still has to make before reaching this one
 async function stopsAway(tripId, stopId) {
   for (const entity of await getFeed("tripupdates")) {
@@ -514,10 +551,10 @@ async function stopsAway(tripId, stopId) {
     if (str(msg(update[1])[1]) !== tripId) continue;
     const now = Date.now() / 1000;
     const ahead = (update[2] || []).map(readMessage)
-      .filter(x => (msg(x[2])[2] || msg(x[3])[2] || [0])[0] > now - 15)
-      .map(x => str(x[4]));
-    const index = ahead.indexOf(String(stopId));
-    return index < 0 ? null : index;
+      .map(x => ({ id: str(x[4]), time: (msg(x[3])[2] || msg(x[2])[2] || [0])[0] }))
+      .filter(x => x.time > now - 15);
+    const index = ahead.findIndex(x => x.id === String(stopId));
+    return index < 0 ? null : { index, time: ahead[index].time };
   }
   return null;
 }
@@ -534,12 +571,18 @@ async function locate(d, stop, back) {
       return show(title, [el("p", "This one isn't reporting a position yet. It may not have started its trip, or buses are switched off."), backButton()]);
     }
     const miles = Math.hypot((v.to[0] - stop.longitude) * M_LON, (v.to[1] - stop.latitude) * M_LAT) / 1609;
-    let count = null;
-    try { count = await stopsAway(d.trip_id, stop.stop_id); } catch (err) { console.error(err); }
+    let count = null, status = "";
+    try {
+      const ahead = await stopsAway(d.trip_id, stop.stop_id);
+      if (ahead) {
+        count = ahead.index;
+        status = await lateness(d.route_id, d.trip_id, stop.stop_id, ahead.time);
+      }
+    } catch (err) { console.error(err); }
     if (mine !== view) return;
     const where = count === null ? "" : count === 0 ? "This is its next stop. " : `${count} stop${count > 1 ? "s" : ""} before yours. `;
     const age = v.props.updated ? `Position ${Math.max(0, Math.round(Date.now() / 1000 - v.props.updated))}s old.` : "";
-    show(title, [el("p", `${where}About ${miles.toFixed(1)} mi away in a straight line.`), el("p", age), backButton()]);
+    show(title, [el("p", `${where}About ${miles.toFixed(1)} mi away in a straight line.`), el("p", status ? `Running ${status}. ${age}` : age), ...alertNotes([d.route_id], [stop.stop_id]), backButton()]);
     if (first) {
       const bounds = new maplibregl.LngLatBounds(v.to, v.to).extend([stop.longitude, stop.latitude]);
       map.fitBounds(bounds, { padding: { top: 140, bottom: 260, left: 60, right: 60 }, maxZoom: 15.5, pitch: 0 });
@@ -559,6 +602,7 @@ async function showStop(id) {
     const list = data.departures.slice(0, 8).map(d => departureRow(d, data.stops[0], () => showStop(id)));
     const name = data.stops[0]?.description || `Stop ${id}`;
     show(name, [favoriteButton({ id: String(id), name }, () => showStop(id)),
+      ...alertNotes(data.departures.map(d => d.route_id), [id]),
       ...(list.length ? list : [el("p", "No upcoming departures.")])]);
   } catch (err) {
     if (mine === view) show(`Stop ${id}`, [el("p", "Couldn't load that stop. Check the number.")]);
@@ -598,6 +642,7 @@ async function showStation(feature) {
     const list = results.flatMap(r => r.departures.slice(0, 3).map(d => ({ ...d, stop: r.stops[0] })))
       .sort((a, b) => a.departure_time - b.departure_time);
     show(name, [favoriteButton({ station: true, name, at: [lon, lat] }, () => showStation(feature)),
+      ...alertNotes(list.map(d => d.route_id), list.map(d => d.stop.stop_id)),
       ...(list.length ? list.map(d => departureRow(d, d.stop, () => showStation(feature))) : [el("p", "No upcoming departures.")])]);
   } catch (err) {
     console.error(err);
@@ -615,16 +660,18 @@ async function ride(kind, key) {
     const v = source.get(key);
     if (!v) return show("This trip is no longer reporting.", []);
     const p = v.props;
-    const title = kind === "bus" ? `Bus ${busLabels[p.route] || p.route}` : `${p.name} ${p.direction}`;
+    const title = kind === "bus" ? busTitle(p.route) : `${p.name} ${p.direction}`;
     const age = p.updated ? `Position ${Math.max(0, Math.round(Date.now() / 1000 - p.updated))}s old` : "";
     map.easeTo({ center: v.to, ...(first ? { zoom: Math.max(map.getZoom(), 15.5), pitch: 60 } : {}) });
     if (first) show(title, [el("p", "Loading next stops…")]);
     first = false;
     try {
       const stops = await nextStops(p.trip);
+      const status = stops.length ? await lateness(p.route, p.trip, stops[0].id, stops[0].time) : "";
       if (mine !== view) return;
       const destination = stops.find(x => x.destination)?.destination;
-      show(destination ? `${title} → ${destination}` : title, [el("p", age),
+      show(destination ? `${title} → ${destination}` : title, [el("p", status ? `Running ${status}. ${age}` : age),
+        ...alertNotes([p.route], stops.map(x => x.id)),
         ...(stops.length ? stops.map(x => el("button", `${x.name}: ${x.when}`, () => showStop(x.id)))
                          : [el("p", "No next-stop predictions for this trip.")])]);
     } catch (err) {
@@ -648,7 +695,7 @@ async function nextStops(tripId) {
       if (!stopNames.has(s.id)) stopNames.set(s.id, await getJSON(`/nextrip/${s.id}`).catch(() => null));
       const info = stopNames.get(s.id);
       const minutes = Math.round((s.time - now) / 60);
-      return { id: s.id, name: info?.stops?.[0]?.description || `Stop ${s.id}`,
+      return { id: s.id, time: s.time, name: info?.stops?.[0]?.description || `Stop ${s.id}`,
                when: minutes < 1 ? "due" : `${minutes} min`,
                destination: info?.departures?.find(d => d.trip_id === tripId)?.description };
     }));
@@ -657,6 +704,15 @@ async function nextStops(tripId) {
 }
 
 // Service alerts
+// warnings that mention one of these stops, or a whole route that's listed
+function alertNotes(routes, stopIds) {
+  const ids = stopIds.map(String);
+  return (alerts || []).filter(a => a.stops.length
+      ? a.stops.some(x => ids.includes(x))
+      : a.routes.some(r => routes.includes(r)))
+    .slice(0, 3).map(a => el("p", `⚠ ${a.title}`));
+}
+
 let alerts = null;
 async function loadAlerts() {
   try {
@@ -666,7 +722,8 @@ async function loadAlerts() {
       const periods = (a[1] || []).map(readMessage);
       if (periods.length && !periods.some(t => (t[1]?.[0] || 0) <= now && (!t[2] || t[2][0] >= now))) return [];
       const routes = [...new Set((a[5] || []).map(x => str(readMessage(x)[2])).filter(Boolean))];
-      return [{ routes, title: str(msg(msg(a[10])[1])[1]), detail: str(msg(msg(a[11])[1])[1]) }];
+      const stops = [...new Set((a[5] || []).map(x => str(readMessage(x)[5])).filter(Boolean))];
+      return [{ routes, stops, title: str(msg(msg(a[10])[1])[1]), detail: str(msg(msg(a[11])[1])[1]) }];
     });
     document.getElementById("alertButton").textContent = `Alerts (${alerts.length})`;
   } catch (err) {
@@ -761,12 +818,12 @@ async function showNearby() {
 // Route filter
 let wantedRoutes = saved("routes-v1", []); // for example ["4", "46", "A"]
 const routeWanted = route => !wantedRoutes.length || route === pickedRoute ||
-  wantedRoutes.includes(String(rapidName(route) || route).toUpperCase());
+  wantedRoutes.includes(String(rapidName(route) || route).replace("MV:", "").toUpperCase());
 let pickedRoute = null;
 
 function applyRouteFilter() {
   const rapidIds = Object.keys(busLabels).filter(id => wantedRoutes.includes((rapidName(id) || "").toUpperCase()));
-  const ids = [...wantedRoutes, ...rapidIds];
+  const ids = [...wantedRoutes, ...rapidIds, ...wantedRoutes.map(r => `MV:${r}`)];
   const on = wantedRoutes.length > 0;
   map.setFilter("bus-lines", on ? ["in", ["get", "route"], ["literal", ids]] : null);
   map.setFilter("bus-stops", on ? ["any", ...ids.map(id => ["in", `|${id}|`, ["get", "routes"]])] : null);
@@ -789,6 +846,49 @@ document.getElementById("filterButton").onclick = () => {
 };
 document.getElementById("favButton").onclick = showFavorites;
 document.getElementById("nearButton").onclick = showNearby;
+// Destinations for bus labels
+let headsigns = { names: [], trips: {} };
+fetch("headsigns.json").then(r => r.ok ? r.json() : null).then(d => { if (d) headsigns = d; }).catch(console.error);
+
+let microOn = false;
+document.getElementById("microButton").onclick = async () => {
+  try {
+    if (!map.getSource("micro")) {
+      const res = await fetch("micro.json");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      map.addSource("micro", { type: "geojson", data: await res.json() });
+      map.addLayer({ id: "micro", type: "fill", source: "micro",
+        paint: { "fill-color": "#6a5acd", "fill-opacity": 0.18, "fill-outline-color": "#4b3fb5" } }, "bus-lines");
+    }
+    microOn = !microOn;
+    map.setLayoutProperty("micro", "visibility", microOn ? "visible" : "none");
+    document.getElementById("microButton").textContent = microOn ? "Metro Micro ✓" : "Metro Micro";
+  } catch (err) {
+    console.error(err);
+    view++;
+    show("Metro Micro", [el("p", "The service areas aren't available yet.")]);
+  }
+};
+
+document.getElementById("changeButton").onclick = async () => {
+  const mine = ++view;
+  try {
+    const res = await fetch("changes.json", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const c = await res.json();
+    if (mine !== view) return;
+    const date = c.start.replace(/(\d{4})(\d\d)(\d\d)/, "$2/$3/$1");
+    const line = (label, ids) => ids.length ? [el("p", `${label}: ${ids.map(id => busLabels[id] || id).join(", ")}`)] : [];
+    const lines = [...line("New routes", c.added), ...line("Removed routes", c.removed),
+                   ...line("Different number of trips", c.changed)];
+    show("Upcoming schedule", c.start === c.current || !lines.length
+      ? [el("p", "No route or trip-count changes posted.")]
+      : [el("p", `Starting ${date}:`), ...lines]);
+  } catch (err) {
+    console.error(err);
+    if (mine === view) show("Upcoming schedule", [el("p", "Not available yet.")]);
+  }
+};
 loadAlerts();
 
 map.on("load", () => {
