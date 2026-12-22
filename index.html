@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Twin Cities Live Trains</title>
+<title>Twin Cities Metro Transit Tracker</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
 <style>
   html, body, #map { margin: 0; height: 100%; }
   #busToggle { position: absolute; left: 10px; bottom: 30px; padding: 8px 12px; background: #fff;
     color: #222; border-radius: 8px; font: 14px system-ui, sans-serif;
     box-shadow: 0 1px 6px rgba(0,0,0,.25); }
-  #menu { position: absolute; left: 10px; top: 56px; display: flex; gap: 6px; }
+  #menu { position: absolute; left: 10px; top: 76px; display: flex; gap: 6px; }
   #menu button, #panel button { font: 14px system-ui, sans-serif; color: #222; background: #fff;
     border: 1px solid #ccc; border-radius: 8px; padding: 8px 12px; }
   #panel { position: absolute; right: 10px; bottom: 40px; width: min(320px, calc(100% - 40px));
@@ -20,14 +20,15 @@
   #panel p { margin: 8px 0; }
   #panel .row { display: block; width: 100%; text-align: left; margin: 4px 0; }
   #panel input { font: 16px system-ui, sans-serif; padding: 7px; width: 100%; box-sizing: border-box; }
-  #status { position: absolute; left: 10px; top: 10px; right: 60px; width: fit-content;
-    padding: 8px 12px; background: #fff; color: #222; border-radius: 8px;
-    font: 14px system-ui, sans-serif; box-shadow: 0 1px 6px rgba(0,0,0,.25); }
+  #header { position: absolute; left: 10px; top: 10px; max-width: calc(100% - 80px); padding: 8px 12px;
+    background: #fff; color: #222; border-radius: 8px; font: 14px system-ui, sans-serif;
+    box-shadow: 0 1px 6px rgba(0,0,0,.25); }
+  #status { margin-top: 2px; }
 </style>
 </head>
 <body>
 <div id="map"></div>
-<div id="status">Loading map…</div>
+<div id="header"><strong>Twin Cities Metro Transit Tracker</strong><div id="status">Loading map…</div></div>
 <label id="busToggle"><input type="checkbox" id="showBuses" checked> Buses <span id="busCount"></span><div id="trackNote"></div></label>
 <div id="menu">
   <button id="stopButton">Stop #</button>
@@ -86,8 +87,12 @@ async function refresh() {
       const key = `${route.id}:${item.trip_id}`;
       const to = [item.longitude, item.latitude];
       const old = vehicles.get(key);
+      const dx = old ? (to[0] - old.to[0]) * M_LON : 0, dy = old ? (to[1] - old.to[1]) * M_LAT : 0;
+      const compass = { NB: 0, EB: Math.PI / 2, SB: Math.PI, WB: -Math.PI / 2 }[item.direction];
+      const course = Math.hypot(dx, dy) > 8 ? Math.atan2(dx, dy) : old?.course ?? compass ?? null;
       seen.add(key);
       vehicles.set(key, {
+        course,
         from: old ? position(old, now) : to,
         to,
         start: now,
@@ -114,8 +119,10 @@ function draw() {
     const at = position(v, now);
     const near = snap(at, v.props.color);
     const point = near ? near.point : at;
-    dots.push({ type: "Feature", geometry: { type: "Point", coordinates: point }, properties: v.props });
-    if (inView(point)) cars.push(...trainCars(point, v.props));
+    const course = near && v.course != null ? align(near.heading, v.course) : v.course;
+    const properties = course == null ? v.props : { ...v.props, course: degrees(course) };
+    dots.push({ type: "Feature", geometry: { type: "Point", coordinates: point }, properties });
+    if (inView(point)) cars.push(...trainCars(point, v.props, course));
   }
   map.getSource("vehicles").setData(collection(dots));
   map.getSource("trains-3d").setData(collection(cars));
@@ -239,20 +246,43 @@ const offset = ([lon, lat], heading, forward, right = 0) => [
   lat + (forward * Math.cos(heading) - right * Math.sin(heading)) / M_LAT,
 ];
 
-function box(center, heading, length, width, properties) {
+// An arrowhead drawn just ahead of a dot, rotated to the direction of travel
+function addArrows(id, source, size) {
+  if (!map.hasImage("arrow")) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 64;
+    const c = canvas.getContext("2d");
+    c.beginPath(); c.moveTo(32, 3); c.lineTo(45, 22); c.lineTo(19, 22); c.closePath();
+    c.lineWidth = 5; c.lineJoin = "round"; c.strokeStyle = "#fff"; c.stroke();
+    c.fillStyle = "#111"; c.fill();
+    map.addImage("arrow", c.getImageData(0, 0, 64, 64), { pixelRatio: 2 });
+  }
+  map.addLayer({ id, type: "symbol", source, maxzoom: ZOOM_3D, filter: ["has", "course"],
+    layout: { "icon-image": "arrow", "icon-size": size, "icon-rotate": ["get", "course"],
+              "icon-rotation-alignment": "map", "icon-allow-overlap": true, "icon-ignore-placement": true } });
+}
+
+const degrees = radians => radians * 180 / Math.PI;
+// flip a track or road direction if it points opposite to the way the vehicle is going
+const align = (axis, course) => course != null && Math.cos(axis - course) < 0 ? axis + Math.PI : axis;
+
+// pointed = give the box a nose at the front
+function box(center, heading, length, width, properties, pointed) {
   const l = length * SCALE / 2, w = width * SCALE / 2;
-  const ring = [[l, -w], [l, w], [-l, w], [-l, -w], [l, -w]].map(([f, r]) => offset(center, heading, f, r));
+  const front = pointed ? [[l - w * 1.6, -w], [l, 0], [l - w * 1.6, w]] : [[l, -w], [l, w]];
+  const ring = [...front, [-l, w], [-l, -w], front[0]].map(([f, r]) => offset(center, heading, f, r));
   return { type: "Feature", geometry: { type: "Polygon", coordinates: [ring] }, properties };
 }
 
 // Three cars, each placed on the track so the train bends around curves
-function trainCars(point, props) {
+function trainCars(point, props, course) {
   const here = snap(point, props.color);
-  const heading = here ? here.heading : 0;
+  const heading = align(here ? here.heading : course || 0, course);
   return [-1, 0, 1].map(i => {
     const guess = offset(here ? here.point : point, heading, i * 28 * SCALE);
     const car = snap(guess, props.color);
-    return box(car ? car.point : guess, car ? car.heading : heading, 27, 3, props);
+    return box(car ? car.point : guess, car ? align(car.heading, heading) : heading, 27, 3, props,
+               i === 1 && course != null);
   });
 }
 
@@ -340,7 +370,7 @@ async function refreshBuses() {
         // use the reported compass bearing, or else the direction it just moved
         const dx = old ? (to[0] - old.to[0]) * M_LON : 0, dy = old ? (to[1] - old.to[1]) * M_LAT : 0;
         const heading = b.bearing ? b.bearing * Math.PI / 180
-          : Math.hypot(dx, dy) > 8 ? Math.atan2(dx, dy) : old ? old.heading : 0;
+          : Math.hypot(dx, dy) > 8 ? Math.atan2(dx, dy) : old ? old.heading : null;
         buses.set(b.id, { heading, from: old ? position(old, now) : to, to, start: now,
           props: { key: b.id, trip: b.trip, route: b.route, updated: b.updated } });
       }
@@ -360,8 +390,9 @@ function drawBuses() {
   for (const b of buses.values()) {
     const at = position(b, now);
     const props = { ...b.props, ...busStyle(b.props.route) };
+    if (b.heading != null) props.course = degrees(b.heading);
     dots.push({ type: "Feature", geometry: { type: "Point", coordinates: at }, properties: props });
-    if (inView(at)) boxes.push(box(at, b.heading, rapidName(b.props.route) ? 18 : 12, 2.8, props));
+    if (inView(at)) boxes.push(box(at, b.heading || 0, rapidName(b.props.route) ? 18 : 12, 2.8, props, b.heading != null));
   }
   map.getSource("buses").setData(collection(dots));
   map.getSource("buses-3d").setData(collection(boxes));
@@ -373,6 +404,7 @@ function addBusLayer() {
   map.addLayer({ id: "buses", type: "circle", source: "buses", maxzoom: ZOOM_3D,
     paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 15, 8],
              "circle-color": ["get", "color"], "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
+  addArrows("bus-arrows", "buses", ["interpolate", ["linear"], ["zoom"], 10, 0.5, 14, 1]);
   add3DLayer("buses-3d", ["get", "color"], 3.2);
   map.addLayer({ id: "bus-labels", type: "symbol", source: "buses", minzoom: 13,
     layout: { "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 13,
@@ -380,7 +412,7 @@ function addBusLayer() {
     paint: { "text-color": "#222", "text-halo-color": "#fff", "text-halo-width": 2 } });
   for (const layer of ["buses", "buses-3d"]) map.on("click", layer, e => ride("bus", e.features[0].properties.key));
   document.getElementById("showBuses").addEventListener("change", e => {
-    for (const layer of ["buses", "buses-3d", "bus-labels"]) {
+    for (const layer of ["buses", "buses-3d", "bus-labels", "bus-arrows"]) {
       map.setLayoutProperty(layer, "visibility", e.target.checked ? "visible" : "none");
     }
   });
@@ -588,6 +620,7 @@ map.on("load", () => {
   map.on("click", "vehicles", e => ride("train", e.features[0].properties.key));
   map.on("mouseenter", "vehicles", () => map.getCanvas().style.cursor = "pointer");
   map.on("mouseleave", "vehicles", () => map.getCanvas().style.cursor = "");
+  addArrows("train-arrows", "vehicles", 1.4);
   add3DLayer("trains-3d", ["get", "color"], 3.8);
   map.on("click", "trains-3d", e => ride("train", e.features[0].properties.key));
   map.on("click", "stations", e => showStation(e.features[0]));
