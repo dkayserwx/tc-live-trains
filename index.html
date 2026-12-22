@@ -23,6 +23,9 @@
   #header { position: absolute; left: 10px; top: 10px; max-width: calc(100% - 80px); padding: 8px 12px;
     background: #fff; color: #222; border-radius: 8px; font: 14px system-ui, sans-serif;
     box-shadow: 0 1px 6px rgba(0,0,0,.25); }
+  #lineToggle { position: absolute; left: 10px; bottom: 80px; padding: 8px 12px; background: #fff;
+    color: #222; border-radius: 8px; font: 14px system-ui, sans-serif;
+    box-shadow: 0 1px 6px rgba(0,0,0,.25); }
   #status { margin-top: 2px; }
 </style>
 </head>
@@ -30,6 +33,7 @@
 <div id="map"></div>
 <div id="header"><strong>Twin Cities Metro Transit Tracker</strong><div id="status">Loading map…</div></div>
 <label id="busToggle"><input type="checkbox" id="showBuses" checked> Buses <span id="busCount"></span><div id="trackNote"></div></label>
+<label id="lineToggle"><input type="checkbox" id="showLines"> Bus lines <span id="lineNote"></span></label>
 <div id="menu">
   <button id="stopButton">Stop #</button>
   <button id="alertButton">Alerts</button>
@@ -115,18 +119,19 @@ async function refresh() {
 
 function draw() {
   const now = performance.now();
-  const dots = [], cars = [];
+  const dots = [], cars = [], arrows = [];
   for (const v of vehicles.values()) {
     const at = position(v, now);
     const near = snap(at, v.props.color);
     const point = near ? near.point : at;
     const course = near && v.course != null ? align(near.heading, v.course) : v.course;
-    const properties = course == null ? v.props : { ...v.props, course: degrees(course) };
-    dots.push({ type: "Feature", geometry: { type: "Point", coordinates: point }, properties });
+    dots.push({ type: "Feature", geometry: { type: "Point", coordinates: point }, properties: v.props });
     if (inView(point)) cars.push(...trainCars(point, v.props, course));
+    if (course != null) arrows.push(arrow(point, course, 14));
   }
   map.getSource("vehicles").setData(collection(dots));
   map.getSource("trains-3d").setData(collection(cars));
+  map.getSource("train-arrows").setData(collection(arrows));
   setTimeout(draw, 500);
 }
 
@@ -247,23 +252,22 @@ const offset = ([lon, lat], heading, forward, right = 0) => [
   lat + (forward * Math.cos(heading) - right * Math.sin(heading)) / M_LAT,
 ];
 
-// A large white arrow inside each dot, rotated to the direction of travel
-function addArrows(id, source, size) {
-  if (!map.hasImage("arrow")) {
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 64;
-    const c = canvas.getContext("2d");
-    c.beginPath(); c.moveTo(32, 8); c.lineTo(52, 52); c.lineTo(32, 41); c.lineTo(12, 52); c.closePath();
-    c.lineWidth = 6; c.lineJoin = "round"; c.strokeStyle = "#111"; c.stroke();
-    c.fillStyle = "#fff"; c.fill();
-    map.addImage("arrow", c.getImageData(0, 0, 64, 64), { pixelRatio: 2 });
-  }
-  map.addLayer({ id, type: "symbol", source, maxzoom: ZOOM_3D, filter: ["has", "course"],
-    layout: { "icon-image": "arrow", "icon-size": size, "icon-rotate": ["get", "course"],
-              "icon-rotation-alignment": "map", "icon-allow-overlap": true, "icon-ignore-placement": true } });
+// A white arrow inside each dot, drawn as a solid shape so it can't fade or blur
+function addArrows(id) {
+  map.addSource(id, { type: "geojson", data: collection([]) });
+  map.addLayer({ id, type: "fill", source: id, maxzoom: ZOOM_3D, paint: { "fill-color": "#fff" } });
 }
 
-const degrees = radians => radians * 180 / Math.PI;
+// radius is the dot's size in screen pixels; heading is in radians from north
+function arrow(center, heading, radius) {
+  const meters = radius * 40075016 * Math.cos(45 * Math.PI / 180) / (512 * 2 ** map.getZoom());
+  const ring = [[0.85, 0], [-0.6, 0.65], [-0.25, 0], [-0.6, -0.65], [0.85, 0]]
+    .map(([f, r]) => offset(center, heading, f * meters, r * meters));
+  return { type: "Feature", geometry: { type: "Polygon", coordinates: [ring] }, properties: {} };
+}
+
+const busRadius = () => 7 + 5 * Math.max(0, Math.min(1, (map.getZoom() - 10) / 4));
+
 // flip a track or road direction if it points opposite to the way the vehicle is going
 const align = (axis, course) => course != null && Math.cos(axis - course) < 0 ? axis + Math.PI : axis;
 
@@ -387,17 +391,78 @@ async function refreshBuses() {
 
 function drawBuses() {
   const now = performance.now();
-  const dots = [], boxes = [];
+  const dots = [], boxes = [], arrows = [];
   for (const b of buses.values()) {
     const at = position(b, now);
     const props = { ...b.props, ...busStyle(b.props.route) };
-    if (b.heading != null) props.course = degrees(b.heading);
+    if (b.heading != null) arrows.push(arrow(at, b.heading, busRadius()));
     dots.push({ type: "Feature", geometry: { type: "Point", coordinates: at }, properties: props });
     if (inView(at)) boxes.push(box(at, b.heading || 0, rapidName(b.props.route) ? 18 : 12, 2.8, props, b.heading != null));
   }
   map.getSource("buses").setData(collection(dots));
   map.getSource("buses-3d").setData(collection(boxes));
+  map.getSource("bus-arrows").setData(collection(arrows));
   setTimeout(drawBuses, 500);
+}
+
+// Loaded only when first needed, because it's a big download
+let busLines;
+function loadBusLines() {
+  return busLines ||= (async () => {
+    const note = document.getElementById("lineNote");
+    note.textContent = "(loading…)";
+    try {
+      const res = await fetch("https://overpass-api.de/api/interpreter", { method: "POST",
+        body: new URLSearchParams({ data: "[out:json][timeout:90];rel[route=bus](44.7,-93.6,45.2,-92.9);out geom;" }) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = buildBusLines((await res.json()).elements);
+      if (!data.features.length) throw new Error("No bus lines returned");
+      map.getSource("bus-lines").setData(data);
+      map.getSource("bus-line-picked").setData(data);
+      note.textContent = "";
+    } catch (err) {
+      console.error(err);
+      note.textContent = "(couldn't load, tap again)";
+      busLines = null;
+    }
+  })();
+}
+
+// one line per stretch of road, tagged with every route that uses it
+function buildBusLines(elements) {
+  const ways = new Map();
+  for (const rel of elements) {
+    const rapid = /(\w+) Line/.exec(rel.tags?.name || "")?.[1];
+    const names = [rel.tags?.ref, rapid].filter(Boolean);
+    for (const m of rel.members || []) {
+      if (m.type !== "way" || m.role.startsWith("platform") || !m.geometry) continue;
+      if (!ways.has(m.ref)) ways.set(m.ref, { points: m.geometry.map(g => [g.lon, g.lat]), names: new Set() });
+      names.forEach(n => ways.get(m.ref).names.add(n));
+    }
+  }
+  return collection([...ways.values()].map(w => ({ type: "Feature",
+    geometry: { type: "LineString", coordinates: w.points },
+    properties: { routes: `|${[...w.names].join("|")}|` } })));
+}
+
+// highlight the line of the bus being followed (null clears it)
+function pickBusLine(route) {
+  const name = route ? rapidName(route) || route : "none";
+  map.setFilter("bus-line-picked", ["in", `|${name}|`, ["get", "routes"]]);
+  if (route) loadBusLines();
+}
+
+function addBusLineLayers() {
+  for (const id of ["bus-lines", "bus-line-picked"]) map.addSource(id, { type: "geojson", data: collection([]) });
+  map.addLayer({ id: "bus-lines", type: "line", source: "bus-lines", layout: { visibility: "none" },
+    paint: { "line-color": "#e4572e", "line-width": 1.5, "line-opacity": 0.55 } });
+  map.addLayer({ id: "bus-line-picked", type: "line", source: "bus-line-picked",
+    filter: ["in", "|none|", ["get", "routes"]],
+    paint: { "line-color": "#d81b60", "line-width": 5, "line-opacity": 0.8 } });
+  document.getElementById("showLines").addEventListener("change", e => {
+    map.setLayoutProperty("bus-lines", "visibility", e.target.checked ? "visible" : "none");
+    if (e.target.checked) loadBusLines();
+  });
 }
 
 function addBusLayer() {
@@ -405,7 +470,7 @@ function addBusLayer() {
   map.addLayer({ id: "buses", type: "circle", source: "buses", maxzoom: ZOOM_3D,
     paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 7, 14, 12],
              "circle-color": ["get", "color"], "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
-  addArrows("bus-arrows", "buses", ["interpolate", ["linear"], ["zoom"], 10, 0.5, 14, 0.9]);
+  addArrows("bus-arrows");
   add3DLayer("buses-3d", ["get", "color"], 3.2);
   map.addLayer({ id: "bus-labels", type: "symbol", source: "buses", minzoom: 13,
     layout: { "text-field": ["get", "label"], "text-font": ["Noto Sans Regular"], "text-size": 13,
@@ -438,7 +503,7 @@ function show(title, nodes) {
   panel.hidden = false;
 }
 
-function closePanel() { view++; panel.hidden = true; }
+function closePanel() { view++; panel.hidden = true; pickBusLine(null); }
 
 async function getJSON(path) {
   const res = await fetch(API + path);
@@ -512,6 +577,7 @@ async function showStation(feature) {
 async function ride(kind, key) {
   const mine = ++view;
   const source = kind === "bus" ? buses : vehicles;
+  pickBusLine(kind === "bus" ? source.get(key)?.props.route : null);
   let first = true;
   while (mine === view) {
     const v = source.get(key);
@@ -606,6 +672,7 @@ document.getElementById("goButton").onclick = () =>
 loadAlerts();
 
 map.on("load", () => {
+  addBusLineLayers(); // lines go underneath everything
   addTrackLayers(); // added first so trains draw on top
   showTracks();
   addBusLayer(); // before trains, so trains stay on top
@@ -621,7 +688,7 @@ map.on("load", () => {
   map.on("click", "vehicles", e => ride("train", e.features[0].properties.key));
   map.on("mouseenter", "vehicles", () => map.getCanvas().style.cursor = "pointer");
   map.on("mouseleave", "vehicles", () => map.getCanvas().style.cursor = "");
-  addArrows("train-arrows", "vehicles", 1);
+  addArrows("train-arrows");
   add3DLayer("trains-3d", ["get", "color"], 3.8);
   map.on("click", "trains-3d", e => ride("train", e.features[0].properties.key));
   map.on("click", "stations", e => showStation(e.features[0]));
