@@ -405,62 +405,31 @@ function drawBuses() {
   setTimeout(drawBuses, 500);
 }
 
-// Road shapes are downloaded once each, even when many routes share them
-async function fetchBusLines(filter) {
-  const query = `[out:json][timeout:60];rel[route=bus]${filter}(44.7,-93.6,45.2,-92.9)->.r;.r out body;way(r.r);out skel geom;`;
-  const res = await fetch("https://overpass-api.de/api/interpreter", { method: "POST",
-    body: new URLSearchParams({ data: query }), signal: AbortSignal.timeout(75000) });
-  if (!res.ok) throw new Error(`server busy (HTTP ${res.status})`);
-  const data = buildBusLines((await res.json()).elements);
-  if (!data.features.length) throw new Error("no lines found");
-  return data;
-}
-
-// every bus line: loaded only when first needed, because it's a big download
+// Route shapes come from bus-lines.geojson, built in this repository from Metro Transit's schedule
 let busLines;
 function loadBusLines() {
   return busLines ||= (async () => {
     const note = document.getElementById("lineNote");
-    const started = Date.now();
-    const timer = setInterval(() => note.textContent = `(loading… ${Math.round((Date.now() - started) / 1000)}s)`, 1000);
     note.textContent = "(loading…)";
     try {
-      map.getSource("bus-lines").setData(await fetchBusLines(""));
+      const res = await fetch("bus-lines.geojson");
+      if (!res.ok) throw new Error(res.status === 404 ? "bus-lines.geojson not found" : `HTTP ${res.status}`);
+      const data = await res.json();
+      map.getSource("bus-lines").setData(data);
+      map.getSource("bus-line-picked").setData(data);
       note.textContent = "";
     } catch (err) {
       console.error(err);
-      note.textContent = `(failed: ${err.message}. Uncheck and check to retry)`;
+      note.textContent = `(${err.message})`;
       busLines = null;
-    } finally {
-      clearInterval(timer);
     }
   })();
 }
 
-// one line per stretch of road
-function buildBusLines(elements) {
-  const used = new Set(elements.filter(e => e.type === "relation")
-    .flatMap(r => r.members.filter(m => m.type === "way" && !m.role.startsWith("platform")).map(m => m.ref)));
-  return collection(elements.filter(e => e.type === "way" && used.has(e.id) && e.geometry).map(w => ({
-    type: "Feature", properties: {},
-    geometry: { type: "LineString", coordinates: w.geometry.map(g => [g.lon, g.lat]) } })));
-}
-
-// highlight the line of the bus being followed (null clears it); one route is a quick download
-const routeLines = new Map();
-let pickedRoute = null;
-async function pickBusLine(route) {
-  pickedRoute = route;
-  map.getSource("bus-line-picked").setData(collection([]));
-  if (!route) return;
-  const rapid = rapidName(route);
-  const filter = rapid ? `[name~"${rapid} Line"]` : `[ref="${String(route).replace(/[^A-Za-z0-9]/g, "")}"]`;
-  try {
-    if (!routeLines.has(route)) routeLines.set(route, await fetchBusLines(filter));
-    if (pickedRoute === route) map.getSource("bus-line-picked").setData(routeLines.get(route));
-  } catch (err) {
-    console.error("Route line didn't load:", err);
-  }
+// highlight the line of the bus being followed (null clears it)
+function pickBusLine(route) {
+  map.setFilter("bus-line-picked", ["==", ["get", "route"], route || "none"]);
+  if (route) loadBusLines();
 }
 
 function addBusLineLayers() {
@@ -468,6 +437,7 @@ function addBusLineLayers() {
   map.addLayer({ id: "bus-lines", type: "line", source: "bus-lines", layout: { visibility: "none" },
     paint: { "line-color": "#e4572e", "line-width": 1.5, "line-opacity": 0.55 } });
   map.addLayer({ id: "bus-line-picked", type: "line", source: "bus-line-picked",
+    filter: ["==", ["get", "route"], "none"],
     paint: { "line-color": "#d81b60", "line-width": 5, "line-opacity": 0.8 } });
   document.getElementById("showLines").addEventListener("change", e => {
     map.setLayoutProperty("bus-lines", "visibility", e.target.checked ? "visible" : "none");
