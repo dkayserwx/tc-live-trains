@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twin Cities Live Trains</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<style>
+  html, body, #map { margin: 0; height: 100%; }
+  #status { position: absolute; left: 10px; top: 10px; right: 60px; width: fit-content;
+    padding: 8px 12px; background: #fff; color: #222; border-radius: 8px;
+    font: 14px system-ui, sans-serif; box-shadow: 0 1px 6px rgba(0,0,0,.25); }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="status">Loading map…</div>
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script>
+// Add bus route numbers here later, e.g. { id: "921", name: "A Line", color: "#e4572e" }
+const ROUTES = [
+  { id: "901", name: "Blue Line",  color: "#0053a0" },
+  { id: "902", name: "Green Line", color: "#00843d" },
+];
+const REFRESH_MS = 10000;   // how often to ask Metro Transit for positions
+const GLIDE_MS = 9000;      // how long a dot takes to slide to its new spot
+
+const statusEl = document.getElementById("status");
+const vehicles = new Map(); // trip_id -> { from, to, start, props }
+
+const map = new maplibregl.Map({
+  container: "map",
+  style: "https://tiles.openfreemap.org/styles/liberty",
+  center: [-93.19, 44.955],
+  zoom: 11.5,
+  pitch: 55,
+  bearing: -15,
+});
+map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
+
+function position(v, now) {
+  const t = Math.min(1, (now - v.start) / GLIDE_MS);
+  return [v.from[0] + (v.to[0] - v.from[0]) * t,
+          v.from[1] + (v.to[1] - v.from[1]) * t];
+}
+
+async function refresh() {
+  const results = await Promise.allSettled(ROUTES.map(async route => {
+    const res = await fetch(`https://svc.metrotransit.org/nextrip/vehicles/${route.id}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return { route, list: await res.json() };
+  }));
+
+  const now = performance.now();
+  let failed = 0;
+  for (const r of results) {
+    if (r.status === "rejected") { failed++; console.error(r.reason); continue; }
+    const { route, list } = r.value;
+    const seen = new Set();
+    for (const item of list) {
+      if (!item.latitude || !item.longitude) continue;
+      const key = `${route.id}:${item.trip_id}`;
+      const to = [item.longitude, item.latitude];
+      const old = vehicles.get(key);
+      seen.add(key);
+      vehicles.set(key, {
+        from: old ? position(old, now) : to,
+        to,
+        start: now,
+        props: { route: route.id, name: route.name, color: route.color,
+                 direction: item.direction, updated: item.location_time },
+      });
+    }
+    // drop trains that have finished their trip
+    for (const key of vehicles.keys()) {
+      if (key.startsWith(`${route.id}:`) && !seen.has(key)) vehicles.delete(key);
+    }
+  }
+
+  statusEl.textContent = failed
+    ? "Couldn't reach Metro Transit for some routes. Retrying…"
+    : `${vehicles.size} trains on the map · ${new Date().toLocaleTimeString()}`;
+  setTimeout(refresh, REFRESH_MS);
+}
+
+function draw() {
+  const now = performance.now();
+  map.getSource("vehicles").setData({
+    type: "FeatureCollection",
+    features: [...vehicles.values()].map(v => ({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: position(v, now) },
+      properties: v.props,
+    })),
+  });
+  setTimeout(draw, 100);
+}
+
+map.on("load", () => {
+  map.addSource("vehicles", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+  map.addLayer({
+    id: "vehicles", type: "circle", source: "vehicles",
+    paint: { "circle-radius": 9, "circle-color": ["get", "color"],
+             "circle-stroke-color": "#fff", "circle-stroke-width": 3 },
+  });
+  map.on("click", "vehicles", e => {
+    const p = e.features[0].properties;
+    const age = Math.max(0, Math.round(Date.now() / 1000 - p.updated));
+    new maplibregl.Popup()
+      .setLngLat(e.features[0].geometry.coordinates)
+      .setText(`${p.name} ${p.direction} · reported ${age}s ago`)
+      .addTo(map);
+  });
+  map.on("mouseenter", "vehicles", () => map.getCanvas().style.cursor = "pointer");
+  map.on("mouseleave", "vehicles", () => map.getCanvas().style.cursor = "");
+  refresh();
+  draw();
+});
+</script>
+</body>
+</html>
