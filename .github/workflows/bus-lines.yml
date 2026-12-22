@@ -2,7 +2,7 @@ name: Update map lines
 on:
   workflow_dispatch:        # lets you run it by hand
   schedule:
-    - cron: "17 11 * * 0"   # and every Sunday morning
+    - cron: "17 11 * * *"   # and every morning
 permissions:
   contents: write
   pages: write
@@ -110,6 +110,94 @@ jobs:
               json.dump(collection(stops), f, separators=(",", ":"))
           print(len(stops), "bus stops")
           PY
+      - name: Extras (schedules, destinations, MVTA, Metro Micro, upcoming changes)
+        run: |
+          python3 - <<'PY'
+          import csv, io, json, os, re, urllib.request, zipfile
+
+          def rows(z, name):
+              return csv.DictReader(io.TextIOWrapper(z.open(name), "utf-8-sig"))
+
+          def fetch(url, path):
+              req = urllib.request.Request(url, headers={"User-Agent": "tc-live-trains"})
+              with urllib.request.urlopen(req, timeout=180) as r, open(path, "wb") as f:
+                  f.write(r.read())
+              return zipfile.ZipFile(path)
+
+          def write(path, data):
+              with open(path, "w") as f:
+                  json.dump(data, f, separators=(",", ":"))
+
+          def seconds(clock):
+              h, m, s = map(int, clock.split(":"))
+              return h * 3600 + m * 60 + s
+
+          main = zipfile.ZipFile("/tmp/gtfs.zip")
+          trips = list(rows(main, "trips.txt"))
+
+          def headsigns():
+              names, index, out = [], {}, {}
+              for t in trips:
+                  name = t.get("trip_headsign", "").strip()
+                  if not name:
+                      continue
+                  if name not in index:
+                      index[name] = len(names)
+                      names.append(name)
+                  out[t["trip_id"]] = index[name]
+              write("headsigns.json", {"names": names, "trips": out})
+
+          def schedules():   # one small file per route: trip -> stop -> scheduled time
+              route_of = {t["trip_id"]: t["route_id"] for t in trips}
+              by_route = {}
+              for s in rows(main, "stop_times.txt"):
+                  route, clock = route_of.get(s["trip_id"]), s.get("departure_time")
+                  if route and clock:
+                      by_route.setdefault(route, {}).setdefault(s["trip_id"], {})[s["stop_id"]] = seconds(clock)
+              os.makedirs("sched", exist_ok=True)
+              for route, data in by_route.items():
+                  write("sched/%s.json" % re.sub(r"[^A-Za-z0-9_-]", "", route), data)
+
+          def mvta():
+              z = fetch("https://srv.mvta.com/InfoPoint/GTFS-zip.ashx", "/tmp/mvta.zip")
+              used = {(t["route_id"], t["shape_id"]) for t in rows(z, "trips.txt") if t.get("shape_id")}
+              points = {}
+              for p in rows(z, "shapes.txt"):
+                  points.setdefault(p["shape_id"], []).append(
+                      (int(p["shape_pt_sequence"]),
+                       [round(float(p["shape_pt_lon"]), 5), round(float(p["shape_pt_lat"]), 5)]))
+              write("mvta-lines.json", {"type": "FeatureCollection", "features": [
+                  {"type": "Feature", "properties": {"route": "MV:" + route},
+                   "geometry": {"type": "LineString", "coordinates": [xy for _, xy in sorted(points[shape])]}}
+                  for route, shape in sorted(used) if len(points.get(shape, [])) > 1]})
+
+          def micro():       # Metro Micro service areas
+              z = fetch("https://svc.metrotransit.org/mtgtfs/gtfs-flex.zip", "/tmp/flex.zip")
+              write("micro.json", json.load(z.open("locations.geojson")))
+
+          def changes():     # compare today's schedule with the upcoming one
+              z = fetch("https://svc.metrotransit.org/mtgtfs/next/gtfs.zip", "/tmp/next.zip")
+              def summary(feed):
+                  counts = {}
+                  for t in rows(feed, "trips.txt"):
+                      counts[t["route_id"]] = counts.get(t["route_id"], 0) + 1
+                  info = next(rows(feed, "feed_info.txt"), {})
+                  return counts, info.get("feed_start_date", "")
+              now, now_start = summary(main)
+              new, new_start = summary(z)
+              write("changes.json", {
+                  "start": new_start, "current": now_start,
+                  "added": sorted(set(new) - set(now)), "removed": sorted(set(now) - set(new)),
+                  "changed": sorted(r for r in set(now) & set(new) if now[r] != new[r])})
+
+          # each extra is separate, so one failing doesn't stop the others
+          for job in (headsigns, schedules, mvta, micro, changes):
+              try:
+                  job()
+                  print("OK:", job.__name__)
+              except Exception as e:
+                  print("::warning::%s failed: %s" % (job.__name__, e))
+          PY
       - name: Save the file and republish the site
         env:
           GH_TOKEN: ${{ github.token }}
@@ -117,6 +205,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add bus-lines.geojson tracks.json bus-stops.json
+          for f in headsigns.json sched mvta-lines.json micro.json changes.json; do
+            if [ -e "$f" ]; then git add "$f"; fi
+          done
           git diff --cached --quiet && exit 0
           git commit -m "Update map lines"
           git push
